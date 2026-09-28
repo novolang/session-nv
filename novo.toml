@@ -1,6 +1,6 @@
 [package]
 name        = "session-nv"
-version     = "0.0.2"
+version     = "0.0.3"
 description = "Sessions for a web application: a store trait with an effect parameter, so a memory store costs [mutate] and a file store costs [fs] and the middleware costs whichever one you mounted.  Signed-cookie and store-backed sessions behind one interface, with rotation on privilege change.  Interface only — every body is a todo()."
 license     = "Apache-2.0"
 
@@ -57,13 +57,13 @@ novo        = ">= 0.8.9"
 # `cookieseal` is where the signing and the encryption live, with the
 # cookie NAME inside the MAC, which is what stops a signed session
 # cookie being moved into another cookie's slot.
-cookie-nv   = "^0.0.1"
+cookie-nv   = "^0.1.0"
 
 # calendar-nv is what an expiry is.  Idle timeout and absolute timeout
 # are two different questions about two different instants, and both
 # arrive as arguments rather than from a clock this package reads —
 # which is why every expiry rule here is a test and not a sleep.
-calendar-nv = "^0.0.2"
+calendar-nv = "^0.2.0"
 
 # crypto-nv is one function: `digest.ct_eq`.  A session identifier is
 # compared against a value an attacker supplies, so the comparison is
