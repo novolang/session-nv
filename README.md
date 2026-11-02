@@ -10,12 +10,6 @@ store at all. Both are behind one interface. It is a port of
 of Flask's `flask.session`, and it is built on
 [cookie-nv](https://novo-lang.org/packages/cookie-nv).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
-
 ## What a session is
 
 HTTP is stateless: each request stands alone. A **session identifier**
@@ -83,10 +77,8 @@ fn main() [io]
     println("reason: ${sess.expiry_reason(after, sess.defaults(), now)}")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: session-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. The tests are the
+specification, and each one names the rule it is holding.
 
 ## What the package contains
 
@@ -258,20 +250,20 @@ and nothing in this package changes.
 ## Tests
 
 ```bash
-novo test tests/sesserr_tests.nv     # the faults and their statuses
-novo test tests/sessid_tests.nv      # minting, parsing, comparing
-novo test tests/sess_tests.nv        # change tracking, the timeouts, flashes
-novo test tests/sesscookie_tests.nv  # the attributes, the ceiling, key rotation
-novo test tests/sessstore_tests.nv   # the trait, at two effect rows
-novo test tests/sessmw_tests.nv      # load, save, sign in, sign out
+novo test tests/sessid_tests.nv       # minting, parsing, comparing
+novo test tests/sess_tests.nv         # change tracking, the timeouts, flashes
+novo test tests/sesscookie_tests.nv   # the attributes, the ceiling, key rotation
+novo test tests/sessstore_tests.nv    # the trait, at two effect rows
+novo test tests/sessmw_tests.nv       # load, save, sign in, sign out
+novo test tests/session_edge_tests.nv # the answers the suites above leave out
 ```
 
 The reference implementations are tower-sessions and Flask's session
 support. RFC 6265 section 6.1 is where the cookie size floor comes
 from, and cookie-nv's own rules decide the attributes.
 
-No test reads a clock or installs a store. Every time is a literal and
-every session is built from public constructors, so "does rotation
+No test reads a clock. Every time is a literal and every session the
+value tests build comes from public constructors, so "does rotation
 carry the data across", "does a read mark the session dirty", "is this
 cookie past the browser's ceiling" and "which timeout ended it" are
 each one comparison.
@@ -280,38 +272,6 @@ each one comparison.
 one test declares `[io, mutate]` and another declares `[io, fs]`,
 calling the same five trait methods against the memory store and the
 file store. The compiler decides that before the run starts.
-
-The tests compile today and fail at run, each on the
-`not implemented: session-nv.<module>.<fn>` panic that is its body.
-That is the expected state of an interface release. They turn green one
-at a time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| Every `pub struct`, `pub enum` and `pub trait` in the six modules | the types are declared |
-| `sesserr.is_retryable`, `.is_configuration_fault`, `.means_no_session`, `.status_for`, `.is_client_safe` | no |
-| `sesserr.SessFault.message` | no |
-| `sessid.new`, `.new_wide`, `.of_bytes`, `.parse`, `.of_uuid` | no |
-| `sessid.text_of`, `.short_of`, `.id_eq`, `.is_uuid`, `.as_uuid`, `.entropy_bits` | no |
-| `sess.defaults`, `.policy`, `.check_policy` | no |
-| `sess.fresh`, `.of_record`, `.to_record` | no |
-| `sess.get`, `.get_or`, `.has`, `.set`, `.remove`, `.keys`, `.len`, `.clear` | no |
-| `sess.flash`, `.take_flash`, `.take_all_flashes`, `.peek_flash`, `.flash_count` | no |
-| `sess.rotate`, `.destroy`, `.touch`, `.superseded` | no |
-| `sess.needs_save`, `.needs_cookie`, `.is_fresh`, `.is_dirty`, `.was_rotated`, `.was_destroyed` | no |
-| `sess.is_expired`, `.expiry_reason`, `.expires_at` | no |
-| `sessstore.memory`, `.memory_len`, `.memory_evicted`, and `SessStore[mutate] for SessMemory` | no |
-| `sessstore.files`, `.file_path`, and `SessStore[fs] for SessFiles` | no |
-| `sessstore.remote_defaults`, `.remote_key`, `.remote_ttl` | no |
-| `sesscookie.defaults`, `.client_side`, `.with_name`, `.with_attrs`, `.is_client_side`, `.problems` | no |
-| `sesscookie.read_id`, `.read_client`, `.verified_by` | no |
-| `sesscookie.write_id`, `.write_client`, `.write_deletion` | no |
-| `sesscookie.client_bytes`, `.cookie_ceiling`, `.rotate_key`, `.key_count` | no |
-| `sessmw.options`, `.with_policy`, `.eager`, `.set_cookie_header`, `.has_cookie` | no |
-| `sessmw.load`, `.session_of`, `.expiry_reason_of`, `.load_faults` | no |
-| `sessmw.save`, `.sign_in`, `.sign_out`, `.sweep` | no |
 
 ## Licence
 

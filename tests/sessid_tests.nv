@@ -1,9 +1,6 @@
 // sessid_tests.nv — the identifier: where its bits come from, what it
 // refuses, and why the comparison is not `==`.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: session-nv.sessid.<fn>`.
-//
 // The two minting tests name `[fs, rand]` in their own rows, which is
 // the compiler agreeing that the entropy comes from the operating
 // system's generator rather than from `rand`.  Everything else is

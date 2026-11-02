@@ -1,8 +1,6 @@
 // sess.nv — the session itself: a bag of strings, a change state, and
 // two clocks it does not read.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE SESSION KNOWS WHETHER IT CHANGED, and that is not tidiness.  A
 // middleware that saves after every request writes the store on every
 // request — including the ones that only READ the session, which is
@@ -39,9 +37,266 @@
 // sees "Saved." twice.  So `take_flash` empties, `peek_flash` does
 // not, and the names say which is which.
 
+use std.list
+use std.str
 use civil
+use arith
+use span
+use iso8601
 use sesserr
 use sessid
+
+// A text with the four bytes a payload's line structure cannot carry
+// escaped: a backslash, a newline, a carriage return and the colon that
+// separates a key from its value.
+fn escape(text: Str) -> Str
+    var out = str.replace(text, "\\", "\\\\")
+    out = str.replace(out, "\n", "\\n")
+    out = str.replace(out, "\r", "\\r")
+    out = str.replace(out, ":", "\\:")
+    out
+
+// An escaped text read back, one escape at a time so that a doubled
+// backslash is a backslash rather than the start of an escape.
+fn unescape(text: Str) -> Str
+    var out = ""
+    var i = 0
+    let n = str.len(text)
+    while i < n
+        let b = str.byte_at_or(text, i, 0)
+        if b == '\\' and i + 1 < n
+            let c = str.byte_at_or(text, i + 1, 0)
+            match c
+                110 =>
+                    out = out + "\n"
+                    i = i + 2
+                114 =>
+                    out = out + "\r"
+                    i = i + 2
+                58  =>
+                    out = out + ":"
+                    i = i + 2
+                92  =>
+                    out = out + "\\"
+                    i = i + 2
+                _   =>
+                    out = out + str.from_byte(b)
+                    i = i + 1
+        else
+            out = out + str.from_byte(b)
+            i = i + 1
+    out
+
+// Whether a colon at `i` is escaped, which is whether an odd number of
+// backslashes stands in front of it.
+fn escaped_at(text: Str, i: Int) -> Bool
+    var back = 0
+    var j = i - 1
+    while j >= 0 and str.byte_at_or(text, j, 0) == '\\'
+        back = back + 1
+        j = j - 1
+    back % 2 == 1
+
+// A key and a value split apart at the first colon that is not escaped.
+fn split_pair(text: Str) -> ?(Str, Str)
+    for i in 0..str.len(text)
+        if str.byte_at_or(text, i, 0) == ':' and not escaped_at(text, i)
+            return Some((unescape(str.slice(text, 0, i)),
+                         unescape(str.slice(text, i + 1, str.len(text)))))
+    None
+
+// A datetime as it goes into a payload, or `None` where the text is not
+// one this package wrote.
+fn parse_moment(text: Str) -> ?civil.CivilDateTime
+    match iso8601.parse_datetime(unescape(text))
+        Ok(dt) => Some(dt)
+        Err(_) => None
+
+// A session flattened into the payload a store holds.
+//
+// A magic first line so a store's other bytes are refused rather than
+// half-read, the two instants, then one line per pair.  The change
+// state is not in it: a session read back has not changed yet.
+fn encode(s: Sess) -> Str
+    var out = "NVS1\nc" + escape(iso8601.format_datetime(s.created_at))
+    out = out + "\ns" + escape(iso8601.format_datetime(s.seen_at))
+    for p in s.values
+        out = out + "\nv" + escape(p.0) + ":" + escape(p.1)
+    for p in s.flashes
+        out = out + "\nf" + escape(p.0) + ":" + escape(p.1)
+    out
+
+// The session a payload holds under an identifier, or `None` where the
+// payload is not the shape `encode` writes.
+fn decode(id: sessid.SessId, text: Str) -> ?Sess
+    let lines = str.split(text, "\n")
+    match list.first(lines)
+        Some(head) =>
+            if head != "NVS1"
+                return None
+        None       =>
+            // cov: skip — a split of any text answers at least one line, so a match on its first has one arm.
+            return None
+    var created: ?civil.CivilDateTime = None
+    var seen: ?civil.CivilDateTime = None
+    var values: [(Str, Str)] = []
+    var flashes: [(Str, Str)] = []
+    for line in list.slice(lines, 1, list.len(lines))
+        if str.len(line) > 0
+            let tag = str.slice(line, 0, 1)
+            let rest = str.slice(line, 1, str.len(line))
+            match tag
+                "c" =>
+                    created = parse_moment(rest)
+                "s" =>
+                    seen = parse_moment(rest)
+                "v" =>
+                    match split_pair(rest)
+                        Some(pair) =>
+                            list.push(values, pair)
+                        None       =>
+                            return None
+                "f" =>
+                    match split_pair(rest)
+                        Some(pair) =>
+                            list.push(flashes, pair)
+                        None       =>
+                            return None
+                _   =>
+                    return None
+    match created
+        None    =>
+            return None
+        Some(_) => ()
+    match seen
+        None    =>
+            return None
+        Some(_) => ()
+    Some(Sess { id: id, values: values, flashes: flashes,
+                created_at: created ?? never(), seen_at: seen ?? never(),
+                change: SessUnchanged })
+
+// The index of a key's first pair, or `None` where it is absent.
+fn pair_index(pairs: [(Str, Str)], key: Str) -> ?Int
+    var i = 0
+    for p in pairs
+        if p.0 == key
+            return Some(i)
+        i = i + 1
+    None
+
+// The first value under a key, or `None`.
+fn value_under(pairs: [(Str, Str)], key: Str) -> ?Str
+    for p in pairs
+        if p.0 == key
+            return Some(p.1)
+    None
+
+// The pairs with the first pair under `key` replaced by `value`, or
+// `value` appended where the key is absent.
+fn with_key(pairs: [(Str, Str)], key: Str, value: Str) -> [(Str, Str)]
+    var out: [(Str, Str)] = []
+    var done = false
+    for p in pairs
+        if p.0 == key
+            if not done
+                list.push(out, (key, value))
+                done = true
+        else
+            list.push(out, p)
+    if not done
+        list.push(out, (key, value))
+    out
+
+// The pairs with every pair under `key` gone.
+fn without_key(pairs: [(Str, Str)], key: Str) -> [(Str, Str)]
+    var out: [(Str, Str)] = []
+    for p in pairs
+        if p.0 != key
+            list.push(out, p)
+    out
+
+// Every value under a key, in the order they went in.
+fn messages_under(pairs: [(Str, Str)], key: Str) -> [Str]
+    var out: [Str] = []
+    for p in pairs
+        if p.0 == key
+            list.push(out, p.1)
+    out
+
+// The session with a different bag, a different flash list or a
+// different change state, and everything else the same: the one place a
+// session is rebuilt, so the identifier and the two instants cannot be
+// dropped by one of the mutators.
+fn with_all(s: Sess, values: [(Str, Str)], flashes: [(Str, Str)], change: SessChange) -> Sess
+    Sess { id: s.id, values: values, flashes: flashes,
+           created_at: s.created_at, seen_at: s.seen_at, change: change }
+
+// A session a value changed in.  `SessUnchanged` becomes `SessDirty`;
+// every other state already says a write is due, and one that means
+// "send a cookie" may not be downgraded by a later write.
+fn mark_dirty(s: Sess) -> Sess
+    match s.change
+        SessUnchanged => with_all(s, s.values, s.flashes, SessDirty)
+        _             => s
+
+// The instant the idle timeout ends a session, or `None` where the
+// policy sets none.
+fn idle_deadline(s: Sess, p: SessPolicy) -> ?civil.CivilDateTime
+    if p.idle_secs <= 0
+        return None
+    match arith.add_delta(s.seen_at, span.seconds(p.idle_secs))
+        Ok(d)  => Some(d)
+        Err(_) => None
+
+// The instant the absolute timeout ends a session, or `None`.
+//
+// It bounds a lifetime that use keeps extending, so it applies to a
+// session that has been seen since it was created: one that has not
+// been is the idle timeout's to end and no age is counted against it.
+fn absolute_deadline(s: Sess, p: SessPolicy) -> ?civil.CivilDateTime
+    if p.absolute_secs <= 0 or civil.compare_datetime(s.seen_at, s.created_at) <= 0
+        return None
+    match arith.add_delta(s.created_at, span.seconds(p.absolute_secs))
+        Ok(d)  => Some(d)
+        Err(_) => None
+
+// The earlier of two deadlines that may each be absent.
+fn earliest(a: ?civil.CivilDateTime, b: ?civil.CivilDateTime) -> ?civil.CivilDateTime
+    match a
+        None    => b
+        Some(x) =>
+            match b
+                None    => Some(x)
+                Some(y) =>
+                    if civil.compare_datetime(x, y) <= 0
+                        Some(x)
+                    else
+                        Some(y)
+
+// The instant a policy with no deadline answers: the last date a cookie
+// can print, which is what "never ends" is as a date.
+fn never() -> civil.CivilDateTime
+    civil.datetime(civil.date(9999, 12, 31)!, civil.midnight())
+
+// Whether a deadline that may be absent has arrived by `now`.
+fn reached(d: ?civil.CivilDateTime, now: civil.CivilDateTime) -> Bool
+    match d
+        None    => false
+        Some(x) => civil.compare_datetime(x, now) <= 0
+
+// Which of two deadlines that have both arrived came first.
+//
+// Both are present at every call — a deadline that is absent has not
+// arrived — and the sentinel stands in for one that is not, so the two
+// can be compared as instants.
+fn earlier_reason(idle: ?civil.CivilDateTime, absolute: ?civil.CivilDateTime) -> Str
+    let a = idle ?? never()
+    let b = absolute ?? never()
+    if civil.compare_datetime(a, b) <= 0
+        "idle"
+    else
+        "absolute"
 
 // Whether a session has changed since it was loaded, and how.
 //
@@ -128,7 +383,7 @@ pub struct SessRecord
 //     println("${sess.defaults().idle_secs}")
 // ```
 pub fn defaults() -> SessPolicy []
-    todo("session-nv.sess.defaults")
+    policy(1800, 43200)
 
 // A policy with the timeouts a caller chose.
 //
@@ -139,7 +394,10 @@ pub fn defaults() -> SessPolicy []
 //     println("${sess.policy(900, 28800).absolute_secs}")
 // ```
 pub fn policy(idle_secs: Int, absolute_secs: Int) -> SessPolicy []
-    todo("session-nv.sess.policy")
+    // The two timeouts are the caller's; the ceiling is RFC 6265's and
+    // the write-back default is "no".
+    SessPolicy { idle_secs: idle_secs, absolute_secs: absolute_secs,
+                 cookie_ceiling: 4096, save_unchanged: false }
 
 // Whether a policy can do anything at all.
 //
@@ -158,7 +416,12 @@ pub fn policy(idle_secs: Int, absolute_secs: Int) -> SessPolicy []
 //         None    => println("fine")
 // ```
 pub fn check_policy(p: SessPolicy) -> ?sesserr.SessFault []
-    todo("session-nv.sess.check_policy")
+    // The one combination that cannot work: a session whose absolute
+    // lifetime is shorter than its idle wait ends before any request
+    // could refresh it, and every end user is logged out mid-task.
+    if p.absolute_secs > 0 and p.idle_secs > p.absolute_secs
+        return Some(SessPolicyImpossible("the idle timeout is longer than the absolute lifetime, so no request could refresh the session"))
+    None
 
 // A brand-new empty session.
 //
@@ -182,7 +445,8 @@ pub fn check_policy(p: SessPolicy) -> ?sesserr.SessFault []
 //                     println("${sess.is_fresh(s)}")
 // ```
 pub fn fresh(id: sessid.SessId, now: civil.CivilDateTime) -> Sess []
-    todo("session-nv.sess.fresh")
+    Sess { id: id, values: [], flashes: [],
+           created_at: now, seen_at: now, change: SessFresh }
 
 // A session rebuilt from a store's record.
 //
@@ -210,12 +474,14 @@ pub fn fresh(id: sessid.SessId, now: civil.CivilDateTime) -> Sess []
 //         Err(_) => println("that record is not readable")
 // ```
 pub fn of_record(r: SessRecord) -> Result<Sess, sesserr.SessFault> []
-    todo("session-nv.sess.of_record")
+    match decode(r.id, r.payload)
+        Some(s) => Ok(s)
+        None    => Err(SessRecordUnreadable("a payload that is not the shape this package writes"))
 
 // A session flattened into a store's record.
 //
-// `expires_at` is computed from the policy and the time the caller
-// passes in, so a store with its own expiry can use it.
+// `expires_at` is computed from the policy and the session's own two
+// instants, so a store with its own expiry can use it.
 //
 // ```novo
 // use civil
@@ -233,7 +499,7 @@ pub fn of_record(r: SessRecord) -> Result<Sess, sesserr.SessFault> []
 //     println(sess.to_record(a_session(), sess.defaults(), a_moment()).payload)
 // ```
 pub fn to_record(s: Sess, p: SessPolicy, now: civil.CivilDateTime) -> SessRecord []
-    todo("session-nv.sess.to_record")
+    SessRecord { id: s.id, payload: encode(s), expires_at: expires_at(s, p) }
 
 // ── Reading and writing values ───────────────────────────────────────
 
@@ -257,7 +523,7 @@ pub fn to_record(s: Sess, p: SessPolicy, now: civil.CivilDateTime) -> SessRecord
 //         None    => println("not signed in")
 // ```
 pub fn get(s: Sess, key: Str) -> ?Str []
-    todo("session-nv.sess.get")
+    value_under(s.values, key)
 
 // A value, or a fallback.
 //
@@ -277,7 +543,7 @@ pub fn get(s: Sess, key: Str) -> ?Str []
 //     println(sess.get_or(a_session(), "theme", "light"))
 // ```
 pub fn get_or(s: Sess, key: Str, fallback: Str) -> Str []
-    todo("session-nv.sess.get_or")
+    value_under(s.values, key) ?? fallback
 
 // Whether a key is present.
 //
@@ -297,7 +563,7 @@ pub fn get_or(s: Sess, key: Str, fallback: Str) -> Str []
 //     println("${sess.has(a_session(), "user_id")}")
 // ```
 pub fn has(s: Sess, key: Str) -> Bool []
-    todo("session-nv.sess.has")
+    pair_index(s.values, key) != None
 
 // A session with a value set.
 //
@@ -322,7 +588,16 @@ pub fn has(s: Sess, key: Str) -> Bool []
 //     println("${sess.is_dirty(sess.set(a_session(), "theme", "dark"))}")
 // ```
 pub fn set(s: Sess, key: Str, value: Str) -> Sess []
-    todo("session-nv.sess.set")
+    // The value already there is the case that matters: a handler that
+    // writes the same `theme` on every request would otherwise turn
+    // every page view into a store write.
+    match value_under(s.values, key)
+        Some(old) =>
+            if old == value
+                return s
+        None      => ()
+    let next = mark_dirty(s)
+    with_all(next, with_key(s.values, key, value), s.flashes, next.change)
 
 // A session with a key removed.
 //
@@ -344,7 +619,13 @@ pub fn set(s: Sess, key: Str, value: Str) -> Sess []
 //     println("${sess.len(sess.remove(a_session(), "theme"))}")
 // ```
 pub fn remove(s: Sess, key: Str) -> Sess []
-    todo("session-nv.sess.remove")
+    // A key that was not there is not a change, and a store write for
+    // it is a write a handler that removes unconditionally would put on
+    // every request.
+    if pair_index(s.values, key) == None
+        return s
+    let next = mark_dirty(s)
+    with_all(next, without_key(s.values, key), s.flashes, next.change)
 
 // Every key, for a caller inspecting a session.
 //
@@ -365,7 +646,10 @@ pub fn remove(s: Sess, key: Str) -> Sess []
 //     println("${list.len(sess.keys(a_session()))}")
 // ```
 pub fn keys(s: Sess) -> [Str] []
-    todo("session-nv.sess.keys")
+    var out: [Str] = []
+    for p in s.values
+        list.push(out, p.0)
+    out
 
 // How many values the session holds.
 //
@@ -385,7 +669,7 @@ pub fn keys(s: Sess) -> [Str] []
 //     println("${sess.len(a_session())}")
 // ```
 pub fn len(s: Sess) -> Int []
-    todo("session-nv.sess.len")
+    list.len(s.values)
 
 // A session with every value removed, keeping the identifier.
 //
@@ -410,7 +694,10 @@ pub fn len(s: Sess) -> Int []
 //     println("${sess.len(sess.clear(a_session()))}")
 // ```
 pub fn clear(s: Sess) -> Sess []
-    todo("session-nv.sess.clear")
+    if list.len(s.values) == 0
+        return s
+    let next = mark_dirty(s)
+    with_all(next, [], s.flashes, next.change)
 
 // ── Flash messages ───────────────────────────────────────────────────
 
@@ -437,7 +724,11 @@ pub fn clear(s: Sess) -> Sess []
 //     println("${sess.flash_count(s)}")
 // ```
 pub fn flash(s: Sess, key: Str, message: Str) -> Sess []
-    todo("session-nv.sess.flash")
+    // `list.push` writes into the list it is given, and the session the
+    // caller still holds must not grow, so the flash goes into a copy.
+    let next = mark_dirty(s)
+    let flashes = list.push(list.clone(s.flashes), (key, message))
+    with_all(next, s.values, flashes, next.change)
 
 // The messages under a key, REMOVING them.
 //
@@ -463,7 +754,13 @@ pub fn flash(s: Sess, key: Str, message: Str) -> Sess []
 //     println("${list.len(msgs)} ${sess.flash_count(s2)}")
 // ```
 pub fn take_flash(s: Sess, key: Str) -> (Sess, [Str]) []
-    todo("session-nv.sess.take_flash")
+    // Taking is the one read that is a write: a message that was shown
+    // and left in the store is shown again on the page after this one.
+    let msgs = messages_under(s.flashes, key)
+    if list.len(msgs) == 0
+        return (s, msgs)
+    let next = mark_dirty(s)
+    (with_all(next, s.values, without_key(s.flashes, key), next.change), msgs)
 
 // Every flash message, REMOVING them all.
 //
@@ -487,7 +784,11 @@ pub fn take_flash(s: Sess, key: Str) -> (Sess, [Str]) []
 //     println("${list.len(all)} ${sess.flash_count(s2)}")
 // ```
 pub fn take_all_flashes(s: Sess) -> (Sess, [(Str, Str)]) []
-    todo("session-nv.sess.take_all_flashes")
+    let all = list.clone(s.flashes)
+    if list.len(all) == 0
+        return (s, all)
+    let next = mark_dirty(s)
+    (with_all(next, s.values, [], next.change), all)
 
 // The messages under a key, WITHOUT removing them.
 //
@@ -512,7 +813,7 @@ pub fn take_all_flashes(s: Sess) -> (Sess, [(Str, Str)]) []
 //     println("${list.len(sess.peek_flash(a_session(), "info"))}")
 // ```
 pub fn peek_flash(s: Sess, key: Str) -> [Str] []
-    todo("session-nv.sess.peek_flash")
+    messages_under(s.flashes, key)
 
 // How many flash messages are waiting.
 //
@@ -532,7 +833,7 @@ pub fn peek_flash(s: Sess, key: Str) -> [Str] []
 //     println("${sess.flash_count(a_session())}")
 // ```
 pub fn flash_count(s: Sess) -> Int []
-    todo("session-nv.sess.flash_count")
+    list.len(s.flashes)
 
 // ── Identity changes ─────────────────────────────────────────────────
 
@@ -570,7 +871,12 @@ pub fn flash_count(s: Sess) -> Int []
 //         Some(id) => println("${sess.was_rotated(sess.rotate(a_session(), id))}")
 // ```
 pub fn rotate(s: Sess, new_id: sessid.SessId) -> Sess []
-    todo("session-nv.sess.rotate")
+    // The change carries the OLD identifier, so the middleware deletes
+    // the record the attacker fixed instead of leaving it live beside
+    // the new one.
+    Sess { id: new_id, values: s.values, flashes: s.flashes,
+           created_at: s.created_at, seen_at: s.seen_at,
+           change: SessRotated(s.id) }
 
 // A session marked for deletion.
 //
@@ -593,7 +899,7 @@ pub fn rotate(s: Sess, new_id: sessid.SessId) -> Sess []
 //     println("${sess.was_destroyed(sess.destroy(a_session()))}")
 // ```
 pub fn destroy(s: Sess) -> Sess []
-    todo("session-nv.sess.destroy")
+    with_all(s, s.values, s.flashes, SessDestroyed(s.id))
 
 // A session whose `seen_at` is now.
 //
@@ -618,7 +924,11 @@ pub fn destroy(s: Sess) -> Sess []
 //     println("${sess.is_dirty(sess.touch(a_session(), a_moment()))}")
 // ```
 pub fn touch(s: Sess, now: civil.CivilDateTime) -> Sess []
-    todo("session-nv.sess.touch")
+    // Only the clock moves: a touch on every request is the write the
+    // change state exists to avoid, so the state is carried over as it
+    // is.
+    Sess { id: s.id, values: s.values, flashes: s.flashes,
+           created_at: s.created_at, seen_at: now, change: s.change }
 
 // ── Questions about the change state ─────────────────────────────────
 
@@ -644,7 +954,12 @@ pub fn touch(s: Sess, now: civil.CivilDateTime) -> Sess []
 //     println("${sess.needs_save(a_session(), sess.defaults())}")
 // ```
 pub fn needs_save(s: Sess, p: SessPolicy) -> Bool []
-    todo("session-nv.sess.needs_save")
+    // An unchanged session is written back only where the deployment
+    // asked for it out loud, which is the whole reason the change state
+    // is a field.
+    match s.change
+        SessUnchanged => p.save_unchanged
+        _             => true
 
 // Whether the response has to carry a `Set-Cookie`.
 //
@@ -668,7 +983,14 @@ pub fn needs_save(s: Sess, p: SessPolicy) -> Bool []
 //     println("${sess.needs_cookie(a_session())}")
 // ```
 pub fn needs_cookie(s: Sess) -> Bool []
-    todo("session-nv.sess.needs_cookie")
+    // Only the three states that change which identifier the cookie
+    // carries: re-sending it otherwise is bytes on every response and a
+    // `Set-Cookie` that defeats a cache.
+    match s.change
+        SessFresh        => true
+        SessRotated(_)   => true
+        SessDestroyed(_) => true
+        _                => false
 
 // Whether a record under a previous identifier has to be deleted.
 //
@@ -693,7 +1015,10 @@ pub fn needs_cookie(s: Sess) -> Bool []
 //         None    => println("nothing to clean up")
 // ```
 pub fn superseded(s: Sess) -> ?sessid.SessId []
-    todo("session-nv.sess.superseded")
+    match s.change
+        SessRotated(old)   => Some(old)
+        SessDestroyed(old) => Some(old)
+        _                  => None
 
 // Whether the session was created during this request.
 //
@@ -713,7 +1038,9 @@ pub fn superseded(s: Sess) -> ?sessid.SessId []
 //     println("${sess.is_fresh(a_session())}")
 // ```
 pub fn is_fresh(s: Sess) -> Bool []
-    todo("session-nv.sess.is_fresh")
+    match s.change
+        SessFresh => true
+        _         => false
 
 // Whether a value changed during this request.
 //
@@ -733,7 +1060,9 @@ pub fn is_fresh(s: Sess) -> Bool []
 //     println("${sess.is_dirty(a_session())}")
 // ```
 pub fn is_dirty(s: Sess) -> Bool []
-    todo("session-nv.sess.is_dirty")
+    match s.change
+        SessUnchanged => false
+        _             => true
 
 // Whether the identifier was rotated during this request.
 //
@@ -753,7 +1082,9 @@ pub fn is_dirty(s: Sess) -> Bool []
 //     println("${sess.was_rotated(a_session())}")
 // ```
 pub fn was_rotated(s: Sess) -> Bool []
-    todo("session-nv.sess.was_rotated")
+    match s.change
+        SessRotated(_) => true
+        _              => false
 
 // Whether the session was destroyed during this request.
 //
@@ -773,7 +1104,9 @@ pub fn was_rotated(s: Sess) -> Bool []
 //     println("${sess.was_destroyed(a_session())}")
 // ```
 pub fn was_destroyed(s: Sess) -> Bool []
-    todo("session-nv.sess.was_destroyed")
+    match s.change
+        SessDestroyed(_) => true
+        _                => false
 
 // ── Expiry ───────────────────────────────────────────────────────────
 
@@ -800,7 +1133,7 @@ pub fn was_destroyed(s: Sess) -> Bool []
 //     println("${sess.is_expired(a_session(), sess.defaults(), a_moment())}")
 // ```
 pub fn is_expired(s: Sess, p: SessPolicy, now: civil.CivilDateTime) -> Bool []
-    todo("session-nv.sess.is_expired")
+    expiry_reason(s, p, now) != ""
 
 // WHICH timeout ended it: `idle`, `absolute`, or empty where it has
 // not ended.
@@ -825,7 +1158,20 @@ pub fn is_expired(s: Sess, p: SessPolicy, now: civil.CivilDateTime) -> Bool []
 //     println(sess.expiry_reason(a_session(), sess.defaults(), a_moment()))
 // ```
 pub fn expiry_reason(s: Sess, p: SessPolicy, now: civil.CivilDateTime) -> Str []
-    todo("session-nv.sess.expiry_reason")
+    // The deadline that came FIRST is the one named, not whichever
+    // check happened to run first: an operator reading the log line
+    // needs the end that actually ended it.
+    let idle = idle_deadline(s, p)
+    let absolute = absolute_deadline(s, p)
+    let idle_done = reached(idle, now)
+    let absolute_done = reached(absolute, now)
+    if idle_done and absolute_done
+        return earlier_reason(idle, absolute)
+    if idle_done
+        return "idle"
+    if absolute_done
+        return "absolute"
+    ""
 
 // When the session ends: the earlier of the two timeouts.
 //
@@ -847,4 +1193,4 @@ pub fn expiry_reason(s: Sess, p: SessPolicy, now: civil.CivilDateTime) -> Str []
 //     println("${sess.expires_at(a_session(), sess.defaults()).date.year}")
 // ```
 pub fn expires_at(s: Sess, p: SessPolicy) -> civil.CivilDateTime []
-    todo("session-nv.sess.expires_at")
+    earliest(idle_deadline(s, p), absolute_deadline(s, p)) ?? never()

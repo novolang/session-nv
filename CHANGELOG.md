@@ -5,6 +5,68 @@ All notable changes to session-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## Unreleased
+
+### Changed
+
+- Error propagation reads `!`, the escape and record-tag dispatch are `match` expressions, and the private searches (`pair_index`, the eviction scan) use an optional rather than `-1`; no public signature or behaviour changes.
+
+## 0.1.0 — 2026-10-11
+
+The bodies land.  Every signature, every effect row and every doc
+comment is the one 0.0.1 published, `stability` moves from `draft` to
+`"experimental"`, and `novo test` is green: the 66 tests of the five
+suites 0.0.1 shipped, and 38 more.
+
+### Added
+
+- `tests/session_edge_tests.nv` — the answers the five suites leave
+  out: the payload's escape grammar driven with payloads written by
+  hand, both deadlines past the end of the calendar, the client-side
+  cookie read and refused on its own, a backend that fails declared in
+  the test as `impl SessStore[] for Faulty`, and the file store's
+  branches reached through a directory of files.
+
+### Known
+
+- Coverage under `src/` is 97.8% of the instrumented lines, 658 of
+  673.  The other 15 are excused by `cov: skip` markers, each naming
+  its reason: one arm of a split that answers at least one line for any
+  text; seven branches of the client-side cookie that only the module's
+  own cipher can reach; three refusals that are the operating system's
+  generator answering nothing and a byte count `uuid.from_bytes` cannot
+  be given; two faults of `sessmw.load` that `read_id` cannot answer
+  without meaning "no session"; and two of the file store, an eviction
+  with no victim and the exhaustiveness arm of `arith.between`.
+- `tests/session_edge_tests.nv` writes scratch directories under
+  `/tmp/session-nv-edge-*`, one per file-store test and emptied before
+  each run.  Two of its cases set a record file to `0o444` and `0o000`
+  to reach a read that still succeeds and a write that does not, which
+  only bites an unprivileged process: the pair stands behind a guard
+  that returns where it does not, and that guard is what a runner
+  running as root would need to replace with markers.
+- No `tests/embedded_probe.nv`, unchanged from 0.0.1: this is a `host`
+  package.
+
+### Design notes
+
+The client-side cookie's seal is HMAC-SHA256 in counter mode under an
+HMAC tag, with the cookie's name inside the MAC.  It is not a standard
+AEAD, and what the choice buys is a seal that needs no store and no
+second primitive; what it does not buy is a nonce-misuse guarantee,
+which is why the nonce comes from the key, the name and the plaintext
+rather than from a generator.
+
+A load writes a row for a session with nothing in it only where the
+options ask with `create_eagerly`.  The default is a record when the
+handler writes to the session, because eager creation costs a row per
+crawler, and a crawler is a request that had no session to keep.
+
+The middleware never calls `sess_touch`: a save writes the whole
+record, so the idle timeout is refreshed by the write a changed session
+was going to make anyway.  A caller whose store touches in one command
+calls it directly.
+
 ## 0.0.3 — 2026-09-28
 
 The dependency ranges move to the dependencies' current releases.  A

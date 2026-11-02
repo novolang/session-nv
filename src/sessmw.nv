@@ -1,8 +1,6 @@
 // sessmw.nv — the two halves a `web` application mounts: load before
 // the handler, save after it.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // EVERY FUNCTION HERE IS EFFECT-POLYMORPHIC, and that is what makes
 // the package usable.  `load<S: SessStore[e]>(sessions: S, …) [e]` is
 // charged what the caller's store supplies: `[mutate]` against
@@ -45,12 +43,68 @@
 // neither record exists — and a request arriving in that window from
 // the same browser finds nothing and is signed out.
 
+use std.list
+use std.str
 use civil
 use sess
 use sesscookie
 use sesserr
 use sessid
 use sessstore
+
+// A policy that ends nothing, for reading a client-side cookie.
+//
+// The read's own expiry check would collapse "the session inside this
+// cookie has ended" into "no session", and the middleware has to name
+// the deadline that fired, so the policy leaves the check to it.
+fn endless() -> sess.SessPolicy
+    sess.policy(0, 0)
+
+// The instant a read under `endless` compares against and never
+// reaches, so nothing but the cookie's own contents can decide.
+fn epoch_midnight() -> civil.CivilDateTime
+    civil.datetime(civil.date_from_epoch_day(0), civil.midnight())
+
+// Whether a session has anything in it a store should keep.
+//
+// A session the handler never wrote to is not worth a row: the default
+// is that a record appears when something is written to it, and
+// `eager` is a deployment saying it wants one for every request.
+fn worth_a_row(s: sess.Sess, o: SessOptions) -> Bool
+    if not sess.is_fresh(s)
+        return true
+    if o.create_eagerly
+        return true
+    sess.len(s) > 0 or sess.flash_count(s) > 0
+
+// The answer a request with no live session gets, carrying the fresh
+// session the handler continues with.  `reason` is empty for a first
+// visit and names what ended the session where a cookie pointed at one.
+fn no_session<S: SessStore[e]>(sessions: S, o: SessOptions, new_id: sessid.SessId,
+                               now: civil.CivilDateTime,
+                               reason: Str) -> Result<SessLoaded, sesserr.SessFault> [e]
+    let first = sess.fresh(new_id, now)
+    // `create_eagerly` asks for a row per request, including the ones
+    // whose handler writes nothing.  A client-side session has no store
+    // for a row to go in.
+    if o.create_eagerly and not sesscookie.is_client_side(o.cookie)
+        match sessions.sess_put(sess.to_record(first, o.policy, now))
+            Some(f) =>
+                return Err(f)
+            None    => ()
+    if reason == ""
+        return Ok(SessNew(first))
+    Ok(SessExpired(first, reason))
+
+// The `Set-Cookie` line a save carries: a deletion where the session
+// was destroyed, and otherwise the kind of cookie the options hold.
+fn cookie_line(c: sesscookie.SessCookie, s: sess.Sess,
+               p: sess.SessPolicy) -> Result<Str, sesserr.SessFault>
+    if sess.was_destroyed(s)
+        return sesscookie.write_deletion(c)
+    if sesscookie.is_client_side(c)
+        return sesscookie.write_client(c, s, p)
+    sesscookie.write_id(c, s, p)
 
 // What a request's session layer resolved to.
 //
@@ -98,7 +152,9 @@ pub struct SessOptions
 //     println("${sessmw.options(sesscookie.defaults(k)).create_eagerly}")
 // ```
 pub fn options(cookie: sesscookie.SessCookie) -> SessOptions []
-    todo("session-nv.sessmw.options")
+    // The conventional policy and no eager creation: a session is
+    // created when a handler writes something into it.
+    SessOptions { cookie: cookie, policy: sess.defaults(), create_eagerly: false }
 
 // The same options under a policy the caller chose.
 //
@@ -120,7 +176,11 @@ pub fn options(cookie: sesscookie.SessCookie) -> SessOptions []
 //         Err(_) => println("that policy cannot work")
 // ```
 pub fn with_policy(o: SessOptions, p: sess.SessPolicy) -> Result<SessOptions, sesserr.SessFault> []
-    todo("session-nv.sessmw.with_policy")
+    // The one combination that cannot work is caught where it is
+    // written, which is the whole reason this returns a `Result`.
+    match sess.check_policy(p)
+        Some(f) => Err(f)
+        None    => Ok(SessOptions { cookie: o.cookie, policy: p, create_eagerly: o.create_eagerly })
 
 // The same options, creating a session for every request.
 //
@@ -141,7 +201,7 @@ pub fn with_policy(o: SessOptions, p: sess.SessPolicy) -> Result<SessOptions, se
 //     println("${o.create_eagerly}")
 // ```
 pub fn eager(o: SessOptions) -> SessOptions []
-    todo("session-nv.sessmw.eager")
+    SessOptions { cookie: o.cookie, policy: o.policy, create_eagerly: true }
 
 // ── Before the handler ───────────────────────────────────────────────
 
@@ -190,7 +250,54 @@ pub fn eager(o: SessOptions) -> SessOptions []
 // ```
 pub fn load<S: SessStore[e]>(sessions: S, o: SessOptions, cookie_header: Str, new_id: sessid.SessId,
                              now: civil.CivilDateTime) -> Result<SessLoaded, sesserr.SessFault> [e]
-    todo("session-nv.sessmw.load")
+    if sesscookie.is_client_side(o.cookie)
+        // The whole session is in the cookie, so the store passed in is
+        // not consulted at all.
+        match sesscookie.read_client(o.cookie, cookie_header, endless(), now)
+            Err(f)      =>
+                if sesserr.means_no_session(f)
+                    return no_session(sessions, o, new_id, now, "")
+                else
+                    // cov: skip — a cookie this package did not write answers a fault that means "no session".
+                    Err(f)
+            Ok(None)    =>
+                return no_session(sessions, o, new_id, now, "")
+            Ok(Some(s)) =>
+                if sess.is_expired(s, o.policy, now)
+                    return no_session(sessions, o, new_id, now,
+                                      sess.expiry_reason(s, o.policy, now))
+                let carried = sess.touch(s, now)
+                Ok(SessFound(carried))
+    else
+        match sesscookie.read_id(o.cookie, cookie_header)
+            Err(f)       =>
+                // A cookie that did not verify is "no session" rather
+                // than a fault: a deployment that rotated its signing key
+                // would otherwise answer 500 to every returning visitor
+                // at once.
+                if sesserr.means_no_session(f)
+                    return no_session(sessions, o, new_id, now, "")
+                else
+                    // cov: skip — read_id answers an unsealed cookie or a bad identifier, and both mean "no session".
+                    Err(f)
+            Ok(None)     =>
+                return no_session(sessions, o, new_id, now, "")
+            Ok(Some(id)) =>
+                match sessions.sess_get(id)!
+                    None         =>
+                        // Gone: never issued, deleted, or dropped by the
+                        // store's own expiry.  The three are one answer.
+                        return no_session(sessions, o, new_id, now, "gone")
+                    Some(record) =>
+                        let found = sess.of_record(record)!
+                        // The deadline is checked BEFORE anything
+                        // moves `seen_at`, or the idle timeout
+                        // could no longer be reached.
+                        if sess.is_expired(found, o.policy, now)
+                            return no_session(sessions, o, new_id, now,
+                                              sess.expiry_reason(found, o.policy, now))
+                        let carried = sess.touch(found, now)
+                        Ok(SessFound(carried))
 
 // The session a `SessLoaded` carries, whichever kind it is.
 //
@@ -209,7 +316,12 @@ pub fn load<S: SessStore[e]>(sessions: S, o: SessOptions, cookie_header: Str, ne
 //     println("${sess.len(sessmw.session_of(sessmw.SessNew(s)))}")
 // ```
 pub fn session_of(l: SessLoaded) -> sess.Sess []
-    todo("session-nv.sessmw.session_of")
+    // All three answers carry a session, which is what lets a handler
+    // that does not care why it got one ignore the difference.
+    match l
+        SessFound(s)      => s
+        SessExpired(s, _) => s
+        SessNew(s)        => s
 
 // Why a previous session ended, or empty.
 //
@@ -230,7 +342,11 @@ pub fn session_of(l: SessLoaded) -> sess.Sess []
 //     println(sessmw.expiry_reason_of(sessmw.SessNew(s)))
 // ```
 pub fn expiry_reason_of(l: SessLoaded) -> Str []
-    todo("session-nv.sessmw.expiry_reason_of")
+    // Empty for the two answers where nothing ended: a first visit and a
+    // session that is live.
+    match l
+        SessExpired(_, reason) => reason
+        _                      => ""
 
 // The cookie faults a load swallowed, so they can be counted.
 //
@@ -251,7 +367,19 @@ pub fn expiry_reason_of(l: SessLoaded) -> Str []
 //     println("${list.len(sessmw.load_faults(o, "__Host-sid=nonsense"))}")
 // ```
 pub fn load_faults(o: SessOptions, cookie_header: Str) -> [sesserr.SessFault] []
-    todo("session-nv.sessmw.load_faults")
+    // The read a load did, kept only for the fault it swallowed.  A
+    // client-side cookie is read under a policy that ends nothing, so
+    // that a session which expired inside one is not counted as a fault.
+    var out: [sesserr.SessFault] = []
+    if sesscookie.is_client_side(o.cookie)
+        match sesscookie.read_client(o.cookie, cookie_header, endless(), epoch_midnight())
+            Err(f) => list.push(out, f)
+            Ok(_)  => ()
+    else
+        match sesscookie.read_id(o.cookie, cookie_header)
+            Err(f) => list.push(out, f)
+            Ok(_)  => ()
+    out
 
 // ── After the handler ────────────────────────────────────────────────
 
@@ -303,7 +431,48 @@ pub struct SessOutcome
 // ```
 pub fn save<S: SessStore[e]>(sessions: S, o: SessOptions, s: sess.Sess,
                              now: civil.CivilDateTime) -> Result<SessOutcome, sesserr.SessFault> [e]
-    todo("session-nv.sessmw.save")
+    let client = sesscookie.is_client_side(o.cookie)
+    // A sign-out: the record goes where there is one, the cookie
+    // expires, and nothing else is written.
+    if sess.was_destroyed(s)
+        if not client
+            let old = sess.superseded(s) ?? s.id
+            match sessions.sess_drop(old)
+                Some(f) =>
+                    return Err(f)
+                None    => ()
+        let ending = cookie_line(o.cookie, s, o.policy)!
+        return Ok(SessOutcome { set_cookie: ending, stored: not client,
+                               dropped_previous: not client })
+    // A session nothing was written to is not worth a row, and a cookie
+    // naming one is not worth bytes on every response.
+    if not worth_a_row(s, o)
+        return Ok(SessOutcome { set_cookie: "", stored: false, dropped_previous: false })
+    if not sess.needs_save(s, o.policy)
+        return Ok(SessOutcome { set_cookie: "", stored: false, dropped_previous: false })
+    let kept = sess.touch(s, now)
+    var stored = false
+    var dropped = false
+    if not client
+        match sessions.sess_put(sess.to_record(kept, o.policy, now))
+            Some(f) =>
+                return Err(f)
+            None    => ()
+        stored = true
+        // The old record goes only after the new one is written, so a
+        // request arriving in between still finds one of the two.
+        match sess.superseded(kept)
+            Some(previous) =>
+                match sessions.sess_drop(previous)
+                    Some(f) =>
+                        return Err(f)
+                    None    =>
+                        dropped = true
+            None           => ()
+    var line = ""
+    if sess.needs_cookie(kept)
+        line = cookie_line(o.cookie, kept, o.policy)!
+    Ok(SessOutcome { set_cookie: line, stored: stored, dropped_previous: dropped })
 
 // A session with the identifier rotated, saved, and the old record
 // gone.
@@ -344,7 +513,12 @@ pub fn save<S: SessStore[e]>(sessions: S, o: SessOptions, s: sess.Sess,
 // ```
 pub fn sign_in<S: SessStore[e]>(sessions: S, o: SessOptions, s: sess.Sess, new_id: sessid.SessId,
                                 now: civil.CivilDateTime) -> Result<SessOutcome, sesserr.SessFault> [e]
-    todo("session-nv.sessmw.sign_in")
+    // Rotating to the identifier the session already carries would
+    // write the record and delete it again in the same call, so it is
+    // passed through as the plain save it is.
+    if sessid.id_eq(s.id, new_id)
+        return save(sessions, o, s, now)
+    save(sessions, o, sess.rotate(s, new_id), now)
 
 // The session destroyed, the record deleted, and a cookie that
 // expires.
@@ -376,7 +550,9 @@ pub fn sign_in<S: SessStore[e]>(sessions: S, o: SessOptions, s: sess.Sess, new_i
 // ```
 pub fn sign_out<S: SessStore[e]>(sessions: S, o: SessOptions, s: sess.Sess,
                                  now: civil.CivilDateTime) -> Result<SessOutcome, sesserr.SessFault> [e]
-    todo("session-nv.sessmw.sign_out")
+    // `destroy` carries the identifier the record lives under, so the
+    // save deletes it and expires the cookie in one pass.
+    save(sessions, o, sess.destroy(s), now)
 
 // ── Housekeeping ─────────────────────────────────────────────────────
 
@@ -402,7 +578,9 @@ pub fn sign_out<S: SessStore[e]>(sessions: S, o: SessOptions, s: sess.Sess,
 // ```
 pub fn sweep<S: SessStore[e]>(sessions: S,
                               now: civil.CivilDateTime) -> Result<Int, sesserr.SessFault> [e]
-    todo("session-nv.sessmw.sweep")
+    // The store decides what an expiry means on its backend; a store
+    // whose server expires rows itself answers zero and means it.
+    sessions.sess_sweep(now)
 
 // The `Set-Cookie` header name, so a caller attaching an outcome does
 // not spell it.
@@ -414,7 +592,8 @@ pub fn sweep<S: SessStore[e]>(sessions: S,
 //     println(sessmw.set_cookie_header())
 // ```
 pub fn set_cookie_header() -> Str []
-    todo("session-nv.sessmw.set_cookie_header")
+    // One spelling, here, so no caller types a header name by hand.
+    "Set-Cookie"
 
 // Whether an outcome has a cookie to attach.
 //
@@ -427,4 +606,6 @@ pub fn set_cookie_header() -> Str []
 //     println("${sessmw.has_cookie(out)}")
 // ```
 pub fn has_cookie(o: SessOutcome) -> Bool []
-    todo("session-nv.sessmw.has_cookie")
+    // A line, not a flag: a caller reads it to attach a header, and a
+    // second field saying the same thing could disagree with it.
+    str.len(o.set_cookie) > 0

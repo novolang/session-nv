@@ -1,8 +1,6 @@
 // sesserr.nv — what can go wrong with a session, and the one answer
 // that is deliberately not an error.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // "NO SUCH SESSION" IS NOT IN THIS ENUM, on purpose.  A store's read
 // answers `?SessRecord`, and `None` covers three cases a caller must
 // not be able to tell apart: the identifier was never issued, the
@@ -74,7 +72,16 @@ impl Error for SessFault
     // cookie ceiling — the two numbers, because "too large" without
     // them tells a deployment nothing it can act on.
     fn message(self) -> Str
-        todo("session-nv.sesserr.SessFault.message")
+        match self
+            SessStoreUnreadable(d)   => "the session store could not be read: ${d}"
+            SessStoreUnwritable(d)   => "the session store could not be written: ${d}"
+            SessRecordUnreadable(d)  => "a session record was not readable: ${d}"
+            SessCookieUnsealed(n)    => "${n}: the session cookie did not verify"
+            SessCookieTooLarge(b, c) => "the session cookie is ${b} bytes, past the ${c} a browser keeps"
+            SessNoKey                => "no session cookie key was supplied"
+            SessBadId(d)             => "not a session identifier: ${d}"
+            SessPolicyImpossible(d)  => "this policy cannot work: ${d}"
+            SessUnsupported(op)      => "${op} is not something this store does"
 
 // Whether the same operation could succeed if it were tried again.
 //
@@ -88,7 +95,12 @@ impl Error for SessFault
 //     println("${sesserr.is_retryable(sesserr.SessStoreUnreadable("timeout"))}")
 // ```
 pub fn is_retryable(f: SessFault) -> Bool []
-    todo("session-nv.sesserr.is_retryable")
+    // Both store faults are an I/O that may come back; everything else
+    // is a shape or a configuration that will not.
+    match f
+        SessStoreUnreadable(_) => true
+        SessStoreUnwritable(_) => true
+        _                      => false
 
 // Whether this is a deployment that is wrong rather than a request
 // that failed.
@@ -103,7 +115,11 @@ pub fn is_retryable(f: SessFault) -> Bool []
 //     println("${sesserr.is_configuration_fault(sesserr.SessNoKey)}")
 // ```
 pub fn is_configuration_fault(f: SessFault) -> Bool []
-    todo("session-nv.sesserr.is_configuration_fault")
+    match f
+        SessNoKey               => true
+        SessPolicyImpossible(_) => true
+        SessUnsupported(_)      => true
+        _                       => false
 
 // Whether the middleware should treat this as "no session" and carry
 // on, rather than answering an error.
@@ -124,7 +140,10 @@ pub fn is_configuration_fault(f: SessFault) -> Bool []
 //     println("${sesserr.means_no_session(sesserr.SessCookieUnsealed("sid"))}")
 // ```
 pub fn means_no_session(f: SessFault) -> Bool []
-    todo("session-nv.sesserr.means_no_session")
+    match f
+        SessCookieUnsealed(_) => true
+        SessBadId(_)          => true
+        _                     => false
 
 // The HTTP status a handler should answer when a fault reaches it.
 //
@@ -141,7 +160,15 @@ pub fn means_no_session(f: SessFault) -> Bool []
 //     println("${sesserr.status_for(sesserr.SessStoreUnwritable("disk full"))}")
 // ```
 pub fn status_for(f: SessFault) -> Int []
-    todo("session-nv.sesserr.status_for")
+    // The request was malformed when the client sent something this
+    // package cannot read; 501 when the store was asked for an
+    // operation it does not have; 500 for the rest, which is a
+    // deployment's fault and nobody else's.
+    match f
+        SessCookieUnsealed(_) => 400
+        SessBadId(_)          => 400
+        SessUnsupported(_)    => 501
+        _                     => 500
 
 // Whether the fault's text may be shown to an end user.
 //
@@ -156,4 +183,11 @@ pub fn status_for(f: SessFault) -> Int []
 //     println("${sesserr.is_client_safe(sesserr.SessStoreUnreadable("/var/lib/x"))}")
 // ```
 pub fn is_client_safe(f: SessFault) -> Bool []
-    todo("session-nv.sesserr.is_client_safe")
+    // The identifier's detail is text an attacker wrote, so it stays
+    // out of a page as well.
+    match f
+        SessStoreUnreadable(_)  => false
+        SessStoreUnwritable(_)  => false
+        SessRecordUnreadable(_) => false
+        SessBadId(_)            => false
+        _                       => true

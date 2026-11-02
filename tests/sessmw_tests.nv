@@ -1,9 +1,6 @@
 // sessmw_tests.nv — the two halves an application mounts, and the
 // faults an application decides about.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: session-nv.<module>.<fn>`.
-//
 // THE ROWS ON THESE TESTS ARE THE POINT AGAIN.  Every function that
 // touches a store here names `[io, mutate]`, because the store is
 // `SessMemory` and the effect parameter charges the caller exactly

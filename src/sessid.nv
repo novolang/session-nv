@@ -1,8 +1,6 @@
 // sessid.nv — the identifier, minted so nobody can guess it and
 // compared so nobody can measure it.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // TWO FUNCTIONS PERFORM AND THE REST DO NOT.  `new` and `new_wide`
 // read the operating system's generator, which on this platform is the
 // device `/dev/urandom`, so they cost `[fs, rand]`.  Everything else —
@@ -32,8 +30,29 @@
 // session is worth somebody's afternoon; it prints as base64url and
 // is not a UUID.
 
+use std.bytes
+use std.str
 use uuid
+use digest
+use rng
 use sesserr
+
+// Base64url without padding, which is the only form a wide identifier
+// prints in and the only one `parse` reads back.
+fn base64url(b: Bytes) -> Str
+    let std64 = bytes.to_base64(b)
+    str.replace(str.replace(str.replace(std64, "+", "-"), "/", "_"), "=", "")
+
+// Whether every byte of a text is in the base64url alphabet.
+//
+// A 43-character text of these bytes decodes to exactly 32, so the
+// alphabet and the length together are the whole of the check.
+fn wide_text_ok(text: Str) -> Bool
+    for i in 0..str.len(text)
+        let b = str.byte_at_or(text, i, 0)
+        if not (b >= 'A' and b <= 'Z' or b >= 'a' and b <= 'z' or b >= '0' and b <= '9' or b == '-' or b == '_')
+            return false
+    true
 
 // A session identifier.
 //
@@ -65,7 +84,10 @@ pub struct SessId
 //         Err(_) => println("no generator on this machine")
 // ```
 pub fn new() -> Result<SessId, sesserr.SessFault> [fs, rand]
-    todo("session-nv.sessid.new")
+    match uuid.v4()
+        Some(u) => Ok(of_uuid(u))
+        // cov: skip — uuid.v4 answers bytes from the operating system, which has no failure to provoke here.
+        None    => Err(SessBadId("the operating system's generator answered nothing"))
 
 // Mint a 256-bit identifier, printed as 43 base64url characters.
 //
@@ -82,7 +104,10 @@ pub fn new() -> Result<SessId, sesserr.SessFault> [fs, rand]
 //         Err(_) => println("no generator on this machine")
 // ```
 pub fn new_wide() -> Result<SessId, sesserr.SessFault> [fs, rand]
-    todo("session-nv.sessid.new_wide")
+    match rng.os_bytes(32)
+        Some(raw) => Ok(SessId { text: base64url(raw) })
+        // cov: skip — rng.os_bytes answers bytes from the operating system, with no failure to provoke here.
+        None      => Err(SessBadId("the operating system's generator answered nothing"))
 
 // An identifier from bytes the caller brought.
 //
@@ -104,7 +129,23 @@ pub fn new_wide() -> Result<SessId, sesserr.SessFault> [fs, rand]
 //         Err(_) => println("not enough bytes to be unguessable")
 // ```
 pub fn of_bytes(raw: Bytes) -> Result<SessId, sesserr.SessFault> []
-    todo("session-nv.sessid.of_bytes")
+    // The two shapes are the two entropy claims: a UUID's 122 bits and
+    // the wide form's 256.  Anything between them would print as a
+    // wide identifier while carrying neither, and `entropy_bits` would
+    // be a lie, so only the two are minted.
+    let n = bytes.len(raw)
+    if n < 16
+        return Err(SessBadId("${n} bytes is below the 16 a session identifier needs"))
+    if n == 16
+        match uuid.from_bytes(raw)
+            Some(u) =>
+                return Ok(of_uuid(u))
+            None    =>
+                // cov: skip — uuid.from_bytes refuses only a byte count that is not sixteen, which is checked above.
+                return Err(SessBadId("sixteen bytes that are not a UUID"))
+    if n != 32
+        return Err(SessBadId("${n} bytes is neither the 16 a UUID holds nor the 32 of the wide form"))
+    Ok(SessId { text: base64url(raw) })
 
 // An identifier as it arrived from a request, CHECKED.
 //
@@ -127,7 +168,18 @@ pub fn of_bytes(raw: Bytes) -> Result<SessId, sesserr.SessFault> []
 //         None    => println("refused")
 // ```
 pub fn parse(text: Str) -> ?SessId []
-    todo("session-nv.sessid.parse")
+    // The length is checked before anything looks at a byte, so a
+    // thousand-character probe is refused without being scanned.
+    let n = str.len(text)
+    if n == 36
+        match uuid.parse(text)
+            Some(u) =>
+                return Some(of_uuid(u))
+            None    =>
+                return None
+    if n == 43 and wide_text_ok(text)
+        return Some(SessId { text: text })
+    None
 
 // The printed form, for a cookie or a log.
 //
@@ -143,7 +195,7 @@ pub fn parse(text: Str) -> ?SessId []
 //         Some(id) => println(sessid.text_of(id))
 // ```
 pub fn text_of(id: SessId) -> Str []
-    todo("session-nv.sessid.text_of")
+    id.text
 
 // The first eight characters, for correlating log lines without
 // putting the credential in them.
@@ -160,7 +212,7 @@ pub fn text_of(id: SessId) -> Str []
 //         Some(id) => println(sessid.short_of(id))
 // ```
 pub fn short_of(id: SessId) -> Str []
-    todo("session-nv.sessid.short_of")
+    str.slice(id.text, 0, 8)
 
 // Whether two identifiers are the same, compared in CONSTANT TIME.
 //
@@ -179,7 +231,7 @@ pub fn short_of(id: SessId) -> Str []
 //         Some(id) => println("${sessid.id_eq(id, id)}")
 // ```
 pub fn id_eq(a: SessId, b: SessId) -> Bool []
-    todo("session-nv.sessid.id_eq")
+    digest.ct_eq(bytes.from_str(a.text), bytes.from_str(b.text))
 
 // Whether an identifier is the UUID shape `new` mints, rather than
 // `new_wide`'s.
@@ -196,7 +248,7 @@ pub fn id_eq(a: SessId, b: SessId) -> Bool []
 //         Some(id) => println("${sessid.is_uuid(id)}")
 // ```
 pub fn is_uuid(id: SessId) -> Bool []
-    todo("session-nv.sessid.is_uuid")
+    str.len(id.text) == 36
 
 // The identifier as a uuid-nv value, where it is one.
 //
@@ -216,7 +268,10 @@ pub fn is_uuid(id: SessId) -> Bool []
 //                 None    => println("a wide identifier")
 // ```
 pub fn as_uuid(id: SessId) -> ?uuid.Uuid []
-    todo("session-nv.sessid.as_uuid")
+    if is_uuid(id)
+        uuid.parse(id.text)
+    else
+        None
 
 // A uuid-nv value as a session identifier.
 //
@@ -231,7 +286,7 @@ pub fn as_uuid(id: SessId) -> ?uuid.Uuid []
 //     println(sessid.text_of(sessid.of_uuid(uuid.nil())))
 // ```
 pub fn of_uuid(id: uuid.Uuid) -> SessId []
-    todo("session-nv.sessid.of_uuid")
+    SessId { text: id.to_str() }
 
 // How many unpredictable bits an identifier carries: 122 for the UUID
 // form, 256 for the wide one.
@@ -248,4 +303,7 @@ pub fn of_uuid(id: uuid.Uuid) -> SessId []
 //         Some(id) => println("${sessid.entropy_bits(id)}")
 // ```
 pub fn entropy_bits(id: SessId) -> Int []
-    todo("session-nv.sessid.entropy_bits")
+    if is_uuid(id)
+        122
+    else
+        256

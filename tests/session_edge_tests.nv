@@ -1,0 +1,1024 @@
+// session_edge_tests.nv — the answers the five suites above leave out.
+//
+// THREE KINDS OF EDGE ARE HERE, and each is a rule rather than a line.
+// The payload's own escape grammar, exercised with payloads written by
+// hand, because a store, a file and a cookie all hand one back.  The
+// FILE STORE, whose every branch a directory of files reaches and a
+// memory store cannot.  And a BACKEND THAT FAILS, which is what the
+// fault branches of the middleware exist for: `load` and `save` each
+// answer a fault rather than a session when a store does.
+//
+// THE ROW ON A TEST NAMES THE STORE IT MOUNTED.  `[io, mutate]` is the
+// memory store, `[io, fs]` the file store, and the failing backend
+// costs nothing at all — `impl SessStore[] for Faulty` — so the tests
+// that reach its faults declare no effect for it.
+//
+// The file store's tests write under `/tmp/session-nv-edge-*`, each
+// under its own name and emptied first, because a suite that only
+// passes on a clean machine is a suite that fails on a dirty one.
+
+use std.test
+use std.list
+use std.str
+use std.bytes
+use fs
+use arith
+use span
+use civil
+use uuid
+use cookieattr
+use cookieparse
+use cookieseal
+use sess
+use sesserr
+use sesscookie
+use sessid
+use sessmw
+use sessstore
+
+fn a_key() -> cookieseal.CookieKeys
+    cookieseal.one_key(bytes.from_byte_list(list.range(0, 32)))
+
+fn t0() -> civil.CivilDateTime
+    civil.datetime(civil.date_from_epoch_day(20708), civil.midnight())
+
+// `secs` seconds after `t0`, so every instant in this file is a literal.
+fn at(secs: Int) -> civil.CivilDateTime
+    match arith.add_delta(t0(), span.seconds(secs))
+        Ok(dt) => dt
+        Err(_) => t0()
+
+fn an_id() -> sessid.SessId
+    sessid.of_uuid(uuid.nil())
+
+fn another_id() -> sessid.SessId
+    sessid.of_uuid(uuid.max())
+
+// A third identifier, because the store tests need two records that
+// stay in the store and one that goes.
+fn a_third_id() -> sessid.SessId
+    match sessid.of_bytes(bytes.from_byte_list(list.range(16, 32)))
+        Ok(id) => id
+        Err(_) => an_id()
+
+fn a_session() -> sess.Sess
+    sess.fresh(an_id(), t0())
+
+// A record whose payload is the text given, under the ordinary
+// identifier: what a store hands back when it holds rubbish.
+fn a_record(payload: Str) -> sess.SessRecord
+    SessRecord { id: an_id(), payload: payload, expires_at: t0() }
+
+// Whether a payload this package did not write is refused rather than
+// half-read, which is the answer `sess.of_record` owes a caller.
+fn refused(payload: Str) -> Bool
+    match sess.of_record(a_record(payload))
+        Err(_) => true
+        Ok(_)  => false
+
+// The conventional options, over the identifier cookie.
+fn opts() -> sessmw.SessOptions
+    sessmw.options(sesscookie.defaults(a_key()))
+
+// The same, over the cookie that carries the session itself.
+fn client_opts() -> sessmw.SessOptions
+    sessmw.options(sesscookie.client_side(a_key()))
+
+// The value of a `Set-Cookie` line as the request header a browser
+// sends back on the next request: the one round trip a test cannot
+// make any other way.
+fn header_of(line: Str) -> Str
+    "__Host-sid=" + (cookieparse.get_str(line, "__Host-sid") ?? "")
+
+// A request header carrying a validly signed identifier cookie, which
+// is the one thing a load cannot tell from a browser's own.
+fn id_header(id: sessid.SessId) -> Str
+    "__Host-sid=" + cookieseal.sign("__Host-sid", sessid.text_of(id), a_key())
+
+// A store whose answers are chosen, because `load` and `save` each have
+// a branch that only a backend which fails reaches.
+struct Faulty
+    // Whether reading a record fails.
+    read_fails: Bool
+    // Whether writing one fails.
+    write_fails: Bool
+    // Whether deleting one fails.
+    delete_fails: Bool
+
+// The three answers a store gives: a read, a write and a delete.
+fn faulty(read_fails: Bool, write_fails: Bool, delete_fails: Bool) -> Faulty
+    Faulty { read_fails: read_fails, write_fails: write_fails,
+             delete_fails: delete_fails }
+
+// A store that touches nothing, so its effect row is empty and a test
+// reaching its faults is charged nothing for them.
+impl SessStore[] for Faulty
+    fn sess_get(self, id: sessid.SessId) -> Result<?sess.SessRecord, sesserr.SessFault>
+        if self.read_fails
+            return Err(SessStoreUnreadable("${sessid.text_of(id)} could not be read"))
+        Ok(None)
+
+    fn sess_put(self, r: sess.SessRecord) -> ?sesserr.SessFault
+        if self.write_fails
+            return Some(SessStoreUnwritable("${sessid.text_of(r.id)} could not be written"))
+        None
+
+    fn sess_drop(self, id: sessid.SessId) -> ?sesserr.SessFault
+        if self.delete_fails
+            return Some(SessStoreUnwritable("${sessid.text_of(id)} could not be deleted"))
+        None
+
+    fn sess_touch(self, id: sessid.SessId, expires_at: civil.CivilDateTime) -> ?sesserr.SessFault
+        if self.write_fails
+            return Some(SessStoreUnwritable("${sessid.text_of(id)} could not be touched"))
+        None
+
+    fn sess_sweep(self, now: civil.CivilDateTime) -> Result<Int, sesserr.SessFault>
+        Err(SessUnsupported("sweep"))
+
+// A store root this run owns: emptied first, so a run that follows a
+// failed one starts from nothing, and created so the first write is
+// not the fault a mistyped root is.
+fn fresh_root(name: Str) -> Str [fs]
+    let root = "/tmp/session-nv-edge-" + name
+    for entry in fs.read_dir(root)
+        let _ = fs.delete(root + "/" + entry)
+    let _ = fs.mkdir_all(root)
+    root
+
+// ── The payload's escapes ────────────────────────────────────────────
+
+@test
+fn test_a_value_the_payload_cannot_carry_raw_survives_a_round_trip() [io]
+    // A payload is one line per pair, so four bytes are escaped: a
+    // backslash, a newline, a carriage return, and the colon between a
+    // key and its value.  A value or a key holding one of them is a
+    // session a store has to be able to give back.
+    test.case("a newline and a carriage return")
+    let s = sess.set(a_session(), "note", "one\ntwo\r")
+    match sess.of_record(sess.to_record(s, sess.defaults(), t0()))
+        Err(_)   => test.assert(false)
+        Ok(back) => test.assert_eq_str(sess.get_or(back, "note", ""), "one\ntwo\r")
+
+    test.case("a backslash, which is what makes an escape an escape")
+    let b = sess.set(a_session(), "win_path", "C:\\Users")
+    match sess.of_record(sess.to_record(b, sess.defaults(), t0()))
+        Err(_)   => test.assert(false)
+        Ok(back) => test.assert_eq_str(sess.get_or(back, "win_path", ""), "C:\\Users")
+
+    test.case("and a colon in the KEY, which is the one that has to be counted")
+    let c = sess.set(a_session(), "a:b", "1")
+    match sess.of_record(sess.to_record(c, sess.defaults(), t0()))
+        Err(_)   => test.assert(false)
+        Ok(back) => test.assert_eq_str(sess.get_or(back, "a:b", ""), "1")
+
+@test
+fn test_a_payload_written_by_hand_is_refused_rather_than_half_read() [io]
+    // A payload arrives from a store, a file or a cookie, so every line
+    // of it is checked.  One case per line of the grammar, built out of
+    // a payload this package did write.
+    let good = sess.to_record(sess.set(a_session(), "k", "v"), sess.defaults(), t0()).payload
+    let lines = str.split(good, "\n")
+    let magic = list.nth(lines, 0) ?? ""
+    let created = list.nth(lines, 1) ?? ""
+    let seen = list.nth(lines, 2) ?? ""
+
+    test.case("no magic line")
+    test.assert(refused("<html>"))
+    test.assert(refused(""))
+
+    test.case("a pair line with no colon in it")
+    test.assert(refused(magic + "\n" + created + "\n" + seen + "\nvk"))
+    test.assert(refused(magic + "\n" + created + "\n" + seen + "\nfk"))
+
+    test.case("a tag no release writes")
+    test.assert(refused(magic + "\n" + created + "\n" + seen + "\nxanything"))
+
+    test.case("a session with no creation instant, and one with no last-seen")
+    test.assert(refused(magic + "\n" + seen))
+    test.assert(refused(magic + "\n" + created))
+
+    test.case("and an instant the calendar cannot read")
+    test.assert(refused(magic + "\ncnot-an-instant\n" + seen))
+
+@test
+fn test_an_escape_this_package_does_not_write_is_kept_as_written() [io]
+    // The decoder's last arm keeps a byte it did not recognise rather
+    // than dropping it, so a payload with one more escape in it reads
+    // as the text it holds instead of losing a character.
+    let good = sess.to_record(a_session(), sess.defaults(), t0()).payload
+    let lines = str.split(good, "\n")
+    let magic = list.nth(lines, 0) ?? ""
+    let created = list.nth(lines, 1) ?? ""
+    let seen = list.nth(lines, 2) ?? ""
+    match sess.of_record(a_record(magic + "\n" + created + "\n" + seen + "\nvk:\\x"))
+        Err(_)   => test.assert(false)
+        Ok(back) => test.assert_eq_str(sess.get_or(back, "k", ""), "\\x")
+
+// A session as a store hands it back: not fresh, not dirty, and the
+// only state a mutation's dirty flag says anything about.
+fn stored() -> sess.Sess
+    match sess.of_record(sess.to_record(a_session(), sess.defaults(), t0()))
+        Ok(s)  => s
+        Err(_) => a_session()
+
+// ── The two deadlines ────────────────────────────────────────────────
+
+@test
+fn test_a_policy_with_no_timeout_ends_never() [io]
+    // Zero means no deadline in each of the two, and the date a cookie
+    // prints for that is the last one the calendar holds.
+    test.case("neither timeout")
+    test.assert(sess.expires_at(a_session(), sess.policy(0, 0)).date.year == 9999)
+
+    test.case("and no idle timeout, with an absolute one")
+    let touched = sess.touch(a_session(), at(100))
+    test.assert(civil.compare_datetime(sess.expires_at(touched, sess.policy(0, 43200)),
+                                       at(43200)) == 0)
+
+@test
+fn test_the_deadline_that_came_first_is_the_one_named() [io]
+    // Both deadlines may have passed by the time a request arrives, so
+    // the one that ended the session is the EARLIER of the two rather
+    // than whichever was checked first.
+    let p = sess.policy(1800, 43200)
+
+    test.case("a session touched once and read long after both have passed")
+    let idle_first = sess.touch(a_session(), at(100))
+    test.assert_eq_str(sess.expiry_reason(idle_first, p, at(44000)), "idle")
+    test.assert(civil.compare_datetime(sess.expires_at(idle_first, p), at(1900)) == 0)
+
+    test.case("and one touched close to its absolute end")
+    let absolute_first = sess.touch(a_session(), at(43100))
+    test.assert_eq_str(sess.expiry_reason(absolute_first, p, at(50000)), "absolute")
+    test.assert(civil.compare_datetime(sess.expires_at(absolute_first, p), at(43200)) == 0)
+
+@test
+fn test_a_deadline_past_the_end_of_the_calendar_is_no_deadline() [io]
+    // The calendar holds years far past 9999 but not every instant, and
+    // the arithmetic refuses a span it cannot hold.  The refusal is a
+    // deadline that never arrives rather than a wrong date or a crash.
+    let far = civil.datetime(civil.date(999999999, 12, 31)!, civil.midnight())
+    let less_far = civil.datetime(civil.date(999999000, 6, 1)!, civil.midnight())
+
+    test.case("an idle timeout that would run past the last date")
+    test.assert(sess.expires_at(sess.fresh(an_id(), far),
+                                sess.policy(1000000000000000, 0)).date.year == 9999)
+
+    test.case("and an absolute one, from a session that has been touched")
+    let stretched = sess.touch(sess.fresh(an_id(), less_far), far)
+    test.assert(sess.expires_at(stretched, sess.policy(0, 1000000000000000)).date.year == 9999)
+
+@test
+fn test_removing_a_key_that_was_there_is_a_change() [io]
+    // The other half of the rule the absent case holds: a read changes
+    // nothing, and a key that WAS there is a write a store has to make.
+    let s = sess.set(sess.set(a_session(), "a", "1"), "b", "2")
+    let after = sess.remove(s, "a")
+
+    test.case("the key goes and the session is dirty")
+    test.assert(sess.has(s, "a"))
+    test.assert(not sess.has(after, "a"))
+    test.assert(sess.is_dirty(after))
+
+    test.case("and the other key is untouched")
+    test.assert(list.len(sess.keys(after)) == 1)
+    test.assert_eq_str(sess.get_or(after, "b", ""), "2")
+
+@test
+fn test_clearing_and_taking_flashes_from_an_empty_session_change_nothing() [io]
+    // Both are early returns rather than writes: a handler that clears
+    // unconditionally would otherwise put a store write and a
+    // `Set-Cookie` on every page a signed-in person loads.
+    let empty = stored()
+    test.case("a loaded session with nothing in it")
+    test.assert(not sess.is_dirty(empty))
+    test.assert(not sess.is_dirty(sess.clear(empty)))
+    test.assert(list.len(sess.keys(sess.clear(empty))) == 0)
+
+    test.case("and one with no flash message at all")
+    let (after, all) = sess.take_all_flashes(empty)
+    test.assert(list.len(all) == 0)
+    test.assert(not sess.is_dirty(after))
+
+@test
+fn test_only_the_three_identifier_changes_ask_for_a_cookie() [io]
+    // Re-sending a cookie otherwise is bytes on every response and a
+    // `Set-Cookie` that defeats a shared cache.
+    let loaded = stored()
+    test.case("a fresh session, a rotation and a destruction are the three")
+    test.assert(sess.needs_cookie(a_session()))
+    test.assert(sess.needs_cookie(sess.rotate(loaded, another_id())))
+    test.assert(sess.needs_cookie(sess.destroy(loaded)))
+
+    test.case("and a write that leaves the identifier alone is not")
+    test.assert(not sess.needs_cookie(loaded))
+    test.assert(not sess.needs_cookie(sess.set(loaded, "a", "1")))
+
+    test.case("was_rotated names the one that re-issued the identifier")
+    test.assert(sess.was_rotated(sess.rotate(loaded, another_id())))
+    test.assert(not sess.was_rotated(sess.destroy(loaded)))
+    test.assert(not sess.was_rotated(sess.set(loaded, "a", "1")))
+
+// ── The identifier ───────────────────────────────────────────────────
+
+@test
+fn test_a_wide_identifier_is_the_shape_that_parses_back() [io]
+    // 43 base64url characters is the only shape besides a UUID this
+    // package mints, and a byte outside that alphabet is not one.
+    let raw = bytes.from_byte_list(list.range(0, 32))
+    match sessid.of_bytes(raw)
+        Err(_) => test.assert(false)
+        Ok(id) =>
+            test.case("the text is 43 characters and reads back as itself")
+            test.assert(str.len(sessid.text_of(id)) == 43)
+            test.assert_some(sessid.parse(sessid.text_of(id)))
+
+    test.case("and a 43-character text with a byte outside the alphabet is refused")
+    test.assert_none(sessid.parse(str.repeat("a", 42) + "!"))
+
+@test
+fn test_bytes_that_are_neither_of_the_two_shapes_are_refused() [io]
+    // An identifier between the two lengths would print as a wide one
+    // while carrying neither claim, and `entropy_bits` would be a lie.
+    test.case("nineteen bytes")
+    match sessid.of_bytes(bytes.from_byte_list(list.range(0, 19)))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and below the sixteen a UUID holds")
+    match sessid.of_bytes(bytes.from_byte_list(list.range(0, 15)))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+// ── The faults ───────────────────────────────────────────────────────
+
+@test
+fn test_every_fault_has_a_message_and_an_audience() [io]
+    // A fault a handler cannot decide about is a fault nobody decides
+    // about, so each one answers the three questions a caller has.
+    let faults = [SessStoreUnreadable("the backend did not answer"),
+                  SessStoreUnwritable("the disk is full"),
+                  SessRecordUnreadable("row 1 is not a record"),
+                  SessCookieUnsealed("__Host-sid"),
+                  SessNoKey,
+                  SessBadId("a value that is not an identifier"),
+                  SessPolicyImpossible("an hour of idle inside ten minutes"),
+                  SessUnsupported("sweep"),
+                  SessCookieTooLarge(5000, 4096)]
+
+    test.case("every one of them says what happened")
+    for f in faults
+        test.assert(str.len(f.message()) > 0)
+
+    test.case("the malformed request is a 400 and the missing method a 501")
+    test.assert(sesserr.status_for(sesserr.SessCookieUnsealed("__Host-sid")) == 400)
+    test.assert(sesserr.status_for(sesserr.SessBadId("nope")) == 400)
+    test.assert(sesserr.status_for(sesserr.SessUnsupported("sweep")) == 501)
+
+    test.case("a write that failed is worth retrying and a missing key is not")
+    test.assert(sesserr.is_retryable(sesserr.SessStoreUnwritable("the disk is full")))
+    test.assert(sesserr.is_retryable(sesserr.SessStoreUnreadable("the disk is gone")))
+    test.assert(not sesserr.is_retryable(sesserr.SessNoKey))
+    test.assert(sesserr.is_configuration_fault(sesserr.SessNoKey))
+    test.assert(not sesserr.is_configuration_fault(sesserr.SessStoreUnwritable("full")))
+
+    test.case("and only the faults with no detail in them reach a page")
+    test.assert(not sesserr.is_client_safe(sesserr.SessStoreUnwritable("the disk is full")))
+    test.assert(not sesserr.is_client_safe(sesserr.SessRecordUnreadable("row 1")))
+    test.assert(not sesserr.is_client_safe(sesserr.SessBadId("a value")))
+    test.assert(sesserr.is_client_safe(sesserr.SessNoKey))
+
+// ── The client-side cookie ───────────────────────────────────────────
+
+@test
+fn test_a_client_side_cookie_carries_the_whole_session_and_no_row_is_written() [io, mutate]
+    // The other kind of cookie: the store is not consulted at all, so a
+    // session is in the browser or nowhere, and a save writes no row.
+    let sessions = sessstore.memory(100)
+    let c = client_opts()
+    let s = sess.set(a_session(), "user_id", "42")
+
+    test.case("the save answers a cookie and nothing reached the store")
+    var line = ""
+    match sessmw.save(sessions, c, s, t0())
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            line = out.set_cookie
+            test.assert(not out.stored)
+            test.assert(not out.dropped_previous)
+            test.assert(sessmw.has_cookie(out))
+    test.assert(sessstore.memory_len(sessions) == 0)
+
+    test.case("and the load reads the session back out of it")
+    match sessmw.load(sessions, c, header_of(line), an_id(), t0())
+        Err(_) => test.assert(false)
+        Ok(l)  =>
+            match l
+                SessFound(back) => test.assert_eq_str(sess.get_or(back, "user_id", ""), "42")
+                _               => test.assert(false)
+
+    test.case("a cookie that did not verify is a first visit, not a fault")
+    match sessmw.load(sessions, c, "__Host-sid=forged.value", an_id(), t0())
+        Err(_) => test.assert(false)
+        Ok(l)  =>
+            match l
+                SessNew(_) => test.assert(true)
+                _          => test.assert(false)
+
+    test.case("and that fault is still countable, where a good one is not")
+    test.assert(list.len(sessmw.load_faults(c, "__Host-sid=forged.value")) == 1)
+    test.assert(list.len(sessmw.load_faults(c, header_of(line))) == 0)
+
+    test.case("a request that carries no cookie at all is a first visit too")
+    match sessmw.load(sessions, c, "", an_id(), t0())
+        Err(_) => test.assert(false)
+        Ok(l)  =>
+            match l
+                SessNew(_) => test.assert(true)
+                _          => test.assert(false)
+
+@test
+fn test_a_client_side_session_the_policy_has_ended_names_the_deadline() [io, mutate]
+    // The read inside the cookie is under a policy that ends nothing,
+    // so the middleware is the one that names the deadline that fired.
+    let sessions = sessstore.memory(100)
+    let c = client_opts()
+    var line = ""
+    match sesscookie.write_client(c.cookie, a_session(), sess.defaults())
+        Err(_) => test.assert(false)
+        Ok(ok) =>
+            line = ok
+
+    match sessmw.load(sessions, c, header_of(line), an_id(), at(100000))
+        Err(_) => test.assert(false)
+        Ok(l)  =>
+            match l
+                SessExpired(_, reason) => test.assert_eq_str(reason, "idle")
+                _                      => test.assert(false)
+
+@test
+fn test_a_cookie_that_was_signed_but_not_sealed_is_refused_rather_than_opened() [io]
+    // A value under this key may carry no box at all: too few bytes for
+    // a tag, or a tag that does not match.  Both are refused before a
+    // byte is decrypted, and the second is the forgery this cipher is
+    // there to catch.
+    let c = sesscookie.client_side(a_key())
+    test.case("a value with no room for a tag in it")
+    let short = cookieseal.sign("__Host-sid", "short", a_key())
+    match sesscookie.read_client(c, "__Host-sid=" + short, sess.defaults(), t0())
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+    test.case("and one whose tag does not match the ciphertext")
+    let wrong = cookieseal.sign("__Host-sid", "aaaabbbbccccddddeeeeffffgggghhhhiiii.jjjj", a_key())
+    match sesscookie.read_client(c, "__Host-sid=" + wrong, sess.defaults(), t0())
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+@test
+fn test_a_client_cookie_read_against_a_policy_that_has_ended_it() [io]
+    // `read_client` takes the policy, so a caller holding a cookie and
+    // no middleware asks the same question the middleware asks.
+    let c = sesscookie.client_side(a_key())
+    var line = ""
+    match sesscookie.write_client(c, a_session(), sess.defaults())
+        Err(_) => test.assert(false)
+        Ok(ok) =>
+            line = ok
+    let value = cookieparse.get_str(line, "__Host-sid") ?? ""
+
+    test.case("a policy that ends nothing still reads the session")
+    match sesscookie.read_client(c, "__Host-sid=" + value, sess.policy(0, 0), at(100000))
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_some(got)
+
+    test.case("and one whose idle timeout has passed reads nothing")
+    match sesscookie.read_client(c, "__Host-sid=" + value, sess.policy(1800, 0), at(100000))
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_none(got)
+
+@test
+fn test_a_cookie_that_cannot_seal_is_refused_before_it_is_written() [io]
+    // A cookie under no key, and one under a key that is not the length
+    // the cipher takes: both are writes that would answer a person a
+    // session that is not there.
+    let no_keys = sesscookie.client_side(cookieseal.keys_of([]))
+    let short = sesscookie.client_side(cookieseal.keys_of([bytes.from_byte_list(list.range(0, 16))]))
+
+    test.case("no key at all")
+    match sesscookie.write_client(no_keys, a_session(), sess.defaults())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a key of the wrong length")
+    match sesscookie.write_client(short, a_session(), sess.defaults())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("which is a cookie that would have taken no bytes anyway")
+    test.assert(sesscookie.client_bytes(no_keys, a_session()) == 0)
+
+    test.case("and the identifier cookie refuses the same way")
+    match sesscookie.write_id(sesscookie.defaults(cookieseal.keys_of([])),
+                              a_session(), sess.defaults())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_cookie_constructors_refuse_what_a_browser_would_ignore() [io]
+    // A `__Host-` name with a `Domain`, a name that is not a token and
+    // an empty name are three cookies a browser drops in silence, which
+    // for a session cookie looks like people being logged out.
+    let with_domain = CookieAttrs { domain: "example.com", path_value: "/",
+                                    life: CookieLifeSession, secure: true,
+                                    http_only: true, same_site: CookieSameSiteLax,
+                                    partitioned: false }
+
+    test.case("a Domain on a __Host- name")
+    match sesscookie.with_attrs(sesscookie.defaults(a_key()), with_domain)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a name that is not a token, and an empty one")
+    match sesscookie.with_name(sesscookie.defaults(a_key()), "sid with a space")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match sesscookie.with_name(sesscookie.defaults(a_key()), "")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and the attributes a browser accepts are the ones that come back")
+    match sesscookie.with_attrs(sesscookie.defaults(a_key()), cookieattr.defaults())
+        Err(_)   => test.assert(false)
+        Ok(good) => test.assert_eq_str(good.name, "__Host-sid")
+
+@test
+fn test_the_cookie_lives_no_longer_than_the_record_it_names() [io]
+    // `Max-Age` is the shorter of the policy's two positive timeouts, so
+    // a cookie cannot outlive the record a store will have dropped.
+    let c = sesscookie.defaults(a_key())
+    test.case("an absolute timeout on its own")
+    match sesscookie.write_id(c, a_session(), sess.policy(0, 3600))
+        Err(_)   => test.assert(false)
+        Ok(line) => test.assert(str.contains(line, "Max-Age=3600"))
+
+    test.case("and an idle one on its own")
+    match sesscookie.write_id(c, a_session(), sess.policy(1800, 0))
+        Err(_)   => test.assert(false)
+        Ok(line) => test.assert(str.contains(line, "Max-Age=1800"))
+
+    test.case("a policy that ends nothing writes a session cookie")
+    match sesscookie.write_id(c, a_session(), sess.policy(0, 0))
+        Err(_)   => test.assert(false)
+        Ok(line) => test.assert(not str.contains(line, "Max-Age"))
+
+@test
+fn test_which_key_verified_a_cookie_is_the_number_a_rotation_watches() [io]
+    // The state a single-key API cannot be in: a deployment drops the
+    // old key when the count against it reaches zero.
+    let c = sesscookie.defaults(a_key())
+    let client = sesscookie.client_side(a_key())
+    var line = ""
+    match sesscookie.write_client(client, a_session(), sess.defaults())
+        Err(_) => test.assert(false)
+        Ok(ok) =>
+            line = ok
+
+    test.case("a signed value, by index")
+    let signed = cookieseal.sign("__Host-sid", sessid.text_of(an_id()), a_key())
+    test.assert_some(sesscookie.verified_by(c, "__Host-sid=" + signed))
+
+    test.case("a sealed one too")
+    test.assert_some(sesscookie.verified_by(client, header_of(line)))
+
+    test.case("and nothing for the two that did not verify")
+    test.assert_none(sesscookie.verified_by(c, "__Host-sid=forged.value"))
+    test.assert_none(sesscookie.verified_by(client, "__Host-sid=forged.value"))
+
+    test.case("nor for a request with no cookie at all")
+    test.assert_none(sesscookie.verified_by(c, ""))
+
+// ── The memory store's ceiling ───────────────────────────────────────
+
+@test
+fn test_a_memory_store_at_its_ceiling_evicts_the_oldest_and_counts_it() [io, mutate]
+    // A session store with no ceiling is a memory-exhaustion surface
+    // anybody with a socket can reach, and at the ceiling the oldest
+    // record is the one that goes.
+    let sessions = sessstore.memory(2)
+    test.assert_none(sessions.sess_put(sess.to_record(a_session(), sess.defaults(), t0())))
+    test.assert_none(sessions.sess_put(sess.to_record(sess.fresh(another_id(), t0()),
+                                                      sess.defaults(), t0())))
+
+    test.case("a third record pushes the first out")
+    test.assert_none(sessions.sess_put(sess.to_record(sess.fresh(a_third_id(), t0()),
+                                                      sess.defaults(), t0())))
+    test.assert(sessstore.memory_len(sessions) == 2)
+    test.assert(sessstore.memory_evicted(sessions) == 1)
+
+    test.case("and the oldest identifier is the one that went")
+    match sessions.sess_get(an_id())
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_none(got)
+
+@test
+fn test_a_memory_sweep_counts_what_it_removed() [io, mutate]
+    // The store's own expiry, which is the instant in the record rather
+    // than the session's payload: a store that kept both would have two
+    // answers to one question.
+    let sessions = sessstore.memory(10)
+    test.assert_none(sessions.sess_put(sess.to_record(a_session(), sess.defaults(), at(1800))))
+    let live = sess.fresh(another_id(), at(10000))
+    test.assert_none(sessions.sess_put(sess.to_record(live, sess.defaults(), at(11800))))
+
+    test.case("a sweep between the two takes one")
+    match sessions.sess_sweep(at(2000))
+        Err(_) => test.assert(false)
+        Ok(n)  => test.assert(n == 1)
+
+    test.case("the ended record is gone and the other is not")
+    match sessions.sess_get(an_id())
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_none(got)
+    match sessions.sess_get(another_id())
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_some(got)
+
+@test
+fn test_a_handle_that_is_not_one_answers_zero_rather_than_panicking() [io, mutate]
+    // A handle is an integer, and one that names no store is a caller's
+    // mistake that a count answers rather than a crash.  A write
+    // through one is kept nowhere, and its ceiling reads as zero.
+    let ghost = SessMemory { cell: 999 }
+    test.assert(sessstore.memory_evicted(ghost) == 0)
+    test.assert(sessstore.memory_len(ghost) == 0)
+
+    test.case("a record written through a handle with no store behind it")
+    test.assert_none(ghost.sess_put(sess.to_record(a_session(), sess.defaults(), t0())))
+    test.assert(sessstore.memory_len(ghost) == 0)
+
+@test
+fn test_a_ttl_whose_deadline_has_passed_is_zero_rather_than_negative() [io, mutate]
+    // A remote store reads a TTL of zero as "no expiry", and the two are
+    // one character apart in most clients, so a deadline behind the
+    // clock must not answer a negative number of seconds.
+    let s = sess.touch(a_session(), t0())
+    test.assert_eq(sessstore.remote_ttl(sess.policy(0, 0), s, at(100000)), 0)
+    test.assert_eq(sessstore.remote_ttl(sess.policy(1800, 0), s, at(100000)), 0)
+
+    test.case("and a live one is the whole seconds remaining")
+    test.assert_eq(sessstore.remote_ttl(sess.policy(1800, 0), s, at(600)), 1200)
+
+// ── The file store ───────────────────────────────────────────────────
+
+@test
+fn test_a_file_store_round_trips_a_record_and_gives_it_back_touched() [io, fs]
+    // The store a single machine uses: one file per session, named for
+    // the identifier, with the expiry on its own first line.
+    let sessions = sessstore.files(fresh_root("files"))
+    let r = sess.to_record(sess.set(a_session(), "user_id", "42"), sess.defaults(), at(1800))
+
+    test.case("nothing is there before it is written")
+    match sessions.sess_get(an_id())
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_none(got)
+
+    test.case("and the record is there after it is written")
+    test.assert_none(sessions.sess_put(r))
+    match sessions.sess_get(an_id())
+        Err(_)         => test.assert(false)
+        Ok(Some(back)) => test.assert_eq_str(back.payload, r.payload)
+        Ok(None)       => test.assert(false)
+
+    test.case("a name nobody wrote is nothing rather than a fault")
+    match sessions.sess_get(another_id())
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_none(got)
+
+    test.case("a touch moves the expiry and keeps the payload")
+    test.assert_none(sessions.sess_touch(an_id(), at(3600)))
+    match sessions.sess_get(an_id())
+        Err(_)          => test.assert(false)
+        Ok(None)        => test.assert(false)
+        Ok(Some(moved)) =>
+            test.assert(civil.compare_datetime(moved.expires_at, at(3600)) == 0)
+            test.assert_eq_str(moved.payload, r.payload)
+
+    test.case("and a drop takes the file with it")
+    test.assert_none(sessions.sess_drop(an_id()))
+    match sessions.sess_get(an_id())
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_none(got)
+
+@test
+fn test_a_file_this_package_did_not_write_is_refused_and_a_sweep_leaves_it() [io, fs]
+    // A directory of files collects things that are not records: an
+    // editor's backup, a README, a file named for an identifier that is
+    // not one.  A sweep is not licensed to delete what it cannot date.
+    let root = fresh_root("files-rubbish")
+    let sessions = sessstore.files(root)
+    let name = sessid.text_of(an_id())
+
+    test.case("a file whose first line is not an instant")
+    let _ = fs.write(root + "/" + name, "<html>\nnot a record")
+    match sessions.sess_get(an_id())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a name that is not an identifier is not looked at")
+    let _ = fs.write(root + "/README", "records live here")
+
+    test.case("and a sweep dates neither of them, so both stay")
+    match sessions.sess_sweep(t0())
+        Err(_) => test.assert(false)
+        Ok(n)  => test.assert(n == 0)
+    test.assert(fs.exists(root + "/" + name))
+    test.assert(fs.exists(root + "/README"))
+
+@test
+fn test_a_file_sweep_deletes_only_what_has_ended() [io, fs]
+    // The record's own expiry, on the first line of its file, which is
+    // the line a payload never puts there.
+    let root = fresh_root("files-expiry")
+    let sessions = sessstore.files(root)
+    test.assert_none(sessions.sess_put(sess.to_record(a_session(), sess.defaults(), at(1800))))
+    let live = sess.fresh(another_id(), at(10000))
+    test.assert_none(sessions.sess_put(sess.to_record(live, sess.defaults(), at(11800))))
+
+    test.case("a directory named for an identifier is not a file to sweep")
+    let _ = fs.mkdir(root + "/" + sessid.text_of(a_third_id()))
+    let _ = fs.write(root + "/" + sessid.text_of(a_third_id()) + "/inner", "not a record")
+
+    test.case("a sweep between the two takes one")
+    match sessions.sess_sweep(at(2000))
+        Err(_) => test.assert(false)
+        Ok(n)  => test.assert(n == 1)
+
+    test.case("the ended record is gone and the other is not")
+    match sessions.sess_get(an_id())
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_none(got)
+    match sessions.sess_get(another_id())
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_some(got)
+
+@test
+fn test_a_directory_where_a_record_belongs_is_a_fault_rather_than_a_session() [io, fs]
+    // A store that answered "no session" for a read it could not make
+    // would sign somebody out over a permissions change, and the two
+    // are different answers for the caller.
+    let root = fresh_root("files-directory")
+    let sessions = sessstore.files(root)
+    let name = sessid.text_of(an_id())
+    let _ = fs.mkdir(root + "/" + name)
+
+    test.case("a read under a name that is a directory")
+    match sessions.sess_get(an_id())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a touch under one")
+    match sessions.sess_touch(an_id(), at(3600))
+        None    => test.assert(false)
+        Some(_) => test.assert(true)
+
+    test.case("and a drop, once the directory has something in it")
+    let _ = fs.write(root + "/" + name + "/inner", "x")
+    match sessions.sess_drop(an_id())
+        None    => test.assert(false)
+        Some(_) => test.assert(true)
+
+@test
+fn test_a_record_the_process_may_not_write_makes_the_touch_a_fault() [io, fs]
+    // A touch is a read-modify-write on a directory of files, so the
+    // read can succeed and the write fail — a mode is the one way to
+    // build that state.  A process running as root writes a 0o444 file
+    // anyway, and the case is then not this case: the guard below leaves
+    // rather than reporting a fault that did not happen.
+    let root = fresh_root("files-modes")
+    let sessions = sessstore.files(root)
+    let probe = root + "/probe"
+    let _ = fs.write(probe, "x")
+    let _ = fs.set_file_mode(probe, 292)
+    if fs.write(probe, "y")
+        return
+
+    test.assert_none(sessions.sess_put(sess.to_record(a_session(), sess.defaults(), at(1800))))
+    let name = sessid.text_of(an_id())
+
+    test.case("a record that may be read but not written")
+    test.assert(fs.set_file_mode(root + "/" + name, 292))
+    match sessions.sess_touch(an_id(), at(3600))
+        None    => test.assert(false)
+        Some(f) =>
+            test.assert(str.contains(f.message(), "could not be written"))
+            test.assert(not sesserr.is_client_safe(f))
+
+    test.case("and one that may not be read is a sweep's to leave alone")
+    test.assert(fs.set_file_mode(root + "/" + name, 0))
+    match sessions.sess_sweep(at(100000))
+        Err(_) => test.assert(false)
+        Ok(n)  => test.assert(n == 0)
+    test.assert(fs.exists(root + "/" + name))
+
+@test
+fn test_a_store_root_that_is_not_there_makes_the_first_write_the_fault() [io, fs]
+    // The directory is not created by the store, so a mistyped root is
+    // a fault that names the path rather than a store that silently
+    // keeps nothing.
+    let sessions = sessstore.files("/no/such/place/for/sessions")
+
+    test.case("a read is nothing rather than a fault")
+    match sessions.sess_get(an_id())
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_none(got)
+
+    test.case("and the write is the fault, with the path in it")
+    match sessions.sess_put(sess.to_record(a_session(), sess.defaults(), t0()))
+        None    => test.assert(false)
+        Some(f) =>
+            test.assert(str.contains(f.message(), "for/sessions"))
+            test.assert(sesserr.is_retryable(f))
+
+    test.case("a drop of what is not there is still a success")
+    test.assert_none(sessions.sess_drop(an_id()))
+
+    test.case("and so is a touch of what is not there")
+    test.assert_none(sessions.sess_touch(an_id(), at(3600)))
+
+// ── A backend that fails ─────────────────────────────────────────────
+
+@test
+fn test_a_store_that_failed_is_a_fault_the_caller_decides_about() [io]
+    // A load that swallowed a store's failure would hand a handler a
+    // fresh session and sign somebody out over a blip, which is the
+    // difference between this package and one that guesses.
+    test.case("a read that failed")
+    match sessmw.load(faulty(true, false, false), opts(), id_header(an_id()), an_id(), t0())
+        Err(f) => test.assert(sesserr.is_retryable(f))
+        Ok(_)  => test.assert(false)
+
+    test.case("a write that failed over an eager session")
+    match sessmw.load(faulty(false, true, false), sessmw.eager(opts()), "", an_id(), t0())
+        Err(f) => test.assert(sesserr.is_retryable(f))
+        Ok(_)  => test.assert(false)
+
+    test.case("a write that failed after the handler wrote something")
+    let s = sess.set(a_session(), "user_id", "42")
+    match sessmw.save(faulty(false, true, false), opts(), s, t0())
+        Err(f) => test.assert(sesserr.is_retryable(f))
+        Ok(_)  => test.assert(false)
+
+    test.case("a delete that failed after a rotation")
+    match sessmw.sign_in(faulty(false, false, true), opts(), s, another_id(), t0())
+        Err(f) => test.assert(sesserr.is_retryable(f))
+        Ok(_)  => test.assert(false)
+
+    test.case("and a delete that failed on the way out")
+    match sessmw.sign_out(faulty(false, false, true), opts(), s, t0())
+        Err(f) => test.assert(sesserr.is_retryable(f))
+        Ok(_)  => test.assert(false)
+
+    test.case("a sweep this store does not have is a 501 and not a 500")
+    match sessmw.sweep(faulty(false, false, false), t0())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(sesserr.status_for(f) == 501)
+
+// ── The middleware's remaining answers ───────────────────────────────
+
+@test
+fn test_a_cookie_naming_a_record_the_store_does_not_have_is_an_expiry() [io, mutate]
+    // `None` from a store covers never issued, deleted and dropped by
+    // its own expiry, and the page a person reads says one word for all
+    // three rather than a second "hello".
+    let sessions = sessstore.memory(100)
+    match sessmw.load(sessions, opts(), id_header(an_id()), an_id(), t0())
+        Err(_) => test.assert(false)
+        Ok(l)  =>
+            test.case("the reason is the record, and the session is fresh")
+            test.assert_eq_str(sessmw.expiry_reason_of(l), "gone")
+            test.assert(sess.len(sessmw.session_of(l)) == 0)
+
+@test
+fn test_an_expired_record_and_a_live_one_under_the_same_identifier() [io, mutate]
+    // The deadline is checked BEFORE anything moves `seen_at`, or the
+    // idle timeout could no longer be reached by the next request.
+    let sessions = sessstore.memory(100)
+    test.assert_none(sessions.sess_put(sess.to_record(a_session(), sess.defaults(), at(1800))))
+
+    test.case("a record that ended while the browser was away")
+    match sessmw.load(sessions, opts(), id_header(an_id()), an_id(), at(100000))
+        Err(_) => test.assert(false)
+        Ok(l)  =>
+            match l
+                SessExpired(_, reason) => test.assert_eq_str(reason, "idle")
+                _                      => test.assert(false)
+
+    test.case("and a live one is found rather than expired")
+    let live = sess.fresh(another_id(), at(10000))
+    test.assert_none(sessions.sess_put(sess.to_record(live, sess.defaults(), at(11800))))
+    match sessmw.load(sessions, opts(), id_header(another_id()), another_id(), at(11000))
+        Err(_) => test.assert(false)
+        Ok(l)  =>
+            let found = sessmw.session_of(l)
+            test.assert_eq_str(sessid.text_of(found.id), sessid.text_of(another_id()))
+            test.assert_eq_str(sessmw.expiry_reason_of(l), "")
+
+@test
+fn test_a_row_that_is_not_a_session_is_a_fault_rather_than_a_fresh_session() [io, mutate]
+    // A store can hold a row this package cannot read — a truncated
+    // write, a row from an older release — and a fresh session handed
+    // over in its place would look to the person like a sign-out.
+    let sessions = sessstore.memory(100)
+    test.assert_none(sessions.sess_put(a_record("<html>")))
+    match sessmw.load(sessions, opts(), id_header(an_id()), an_id(), t0())
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+@test
+fn test_a_cookie_that_is_signed_but_is_not_an_identifier_is_a_first_visit() [io, mutate]
+    // `sesserr.means_no_session` is true for an unreadable identifier as
+    // well as for an unsealed cookie: a request carrying a value this
+    // package cannot read is a request from somebody to send to a
+    // sign-in page, not a 500.  It is counted rather than hidden.
+    let sessions = sessstore.memory(100)
+    let header = "__Host-sid=" + cookieseal.sign("__Host-sid", "not-an-identifier", a_key())
+
+    test.case("the middleware carries on with a fresh session")
+    match sessmw.load(sessions, opts(), header, an_id(), t0())
+        Ok(l)  =>
+            match l
+                SessNew(_) => test.assert(true)
+                _          => test.assert(false)
+        Err(_) => test.assert(false)
+
+    test.case("and counts it, so a key rotation is a graph and not a guess")
+    test.assert(list.len(sessmw.load_faults(opts(), header)) == 1)
+
+    test.case("the reader underneath reports it as a fault")
+    match sesscookie.read_id(sesscookie.defaults(a_key()), header)
+        Err(f) => test.assert_eq(sesserr.status_for(f), 400)
+        Ok(_)  => test.assert(false)
+
+    test.case("and nothing was written for the visitor who sent it")
+    test.assert(sessstore.memory_len(sessions) == 0)
+
+@test
+fn test_a_session_is_not_worth_a_row_until_something_is_written_to_it() [io, mutate]
+    // A public page that creates a session for every visitor creates
+    // one for every crawler too, and a deployment discovers this as a
+    // store growing by a million empty rows a week.
+    let sessions = sessstore.memory(100)
+    test.case("a fresh session with nothing in it")
+    match sessmw.save(sessions, opts(), a_session(), t0())
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            test.assert(not out.stored)
+            test.assert(not sessmw.has_cookie(out))
+    test.assert(sessstore.memory_len(sessions) == 0)
+
+    test.case("and one the deployment asked for anyway")
+    match sessmw.save(sessions, sessmw.eager(opts()), a_session(), t0())
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            test.assert(out.stored)
+            test.assert(sessmw.has_cookie(out))
+    test.assert(sessstore.memory_len(sessions) == 1)
+
+@test
+fn test_an_eager_load_writes_the_row_before_the_handler_runs() [io, mutate]
+    // Eager creation is said out loud because the cost is a store row
+    // per crawler, and it is paid at the load rather than at the save
+    // so a request that never reaches one still has a row.
+    let sessions = sessstore.memory(100)
+    match sessmw.load(sessions, sessmw.eager(opts()), "", an_id(), t0())
+        Err(_) => test.assert(false)
+        Ok(l)  =>
+            match l
+                SessNew(_) => test.assert(true)
+                _          => test.assert(false)
+    test.assert(sessstore.memory_len(sessions) == 1)
+
+    test.case("and a client-side session has no store for a row to go in")
+    match sessmw.load(sessions, sessmw.eager(client_opts()), "", an_id(), t0())
+        Err(_) => test.assert(false)
+        Ok(_)  => test.assert(true)
+    test.assert(sessstore.memory_len(sessions) == 1)
+
+@test
+fn test_signing_in_under_the_identifier_a_session_already_has_is_a_plain_save() [io, mutate]
+    // Rotating to the value the session carries would write the record
+    // and delete it again inside one call, which is a sign-in that
+    // leaves nothing behind.
+    let sessions = sessstore.memory(100)
+    let s = sess.set(a_session(), "user_id", "42")
+    match sessmw.sign_in(sessions, opts(), s, an_id(), t0())
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            test.assert(out.stored)
+            test.assert(not out.dropped_previous)
+
+    test.case("and the record is still there, which is the point")
+    match sessions.sess_get(an_id())
+        Err(_)  => test.assert(false)
+        Ok(got) => test.assert_some(got)

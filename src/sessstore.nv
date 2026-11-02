@@ -1,8 +1,6 @@
 // sessstore.nv — where sessions live, behind one trait with an effect
 // parameter.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `SessStore[e]` IS THE LOAD-BEARING INTERFACE OF THIS PACKAGE, and
 // the `[e]` is the whole of the argument.
 //
@@ -51,10 +49,148 @@
 // its own client and mounts it.  Depending on redis-nv here would make
 // every application that uses a file store compile a Redis client.
 
+use std.list
+use std.str
+use fs
 use civil
+use arith
+use span
+use iso8601
 use sesserr
 use sess
 use sessid
+
+// One record in a memory store: which store it belongs to, and the
+// record itself.  Every store's rows live in ONE table because a handle
+// is an integer and a process has one memory.
+struct MemRow
+    cell: Int
+    record: sess.SessRecord
+
+// One memory store's bookkeeping: the ceiling and how many records have
+// been dropped to stay under it.
+struct MemStore
+    capacity: Int
+    evicted: Int
+
+// The memory stores this process has opened, indexed by the integer a
+// `SessMemory` holds, and the rows of all of them together.
+//
+// Module-level and writable, which is the whole reason the memory store
+// costs `[mutate]`: there is nowhere else for a process to keep what a
+// handle refers to, and a binding one call writes and the next reads is
+// exactly the effect the row names.  Rows are held in write order, so a
+// store's ceiling evicts from the front of its own run of rows.
+var mem_stores: [MemStore] = []
+var mem_rows: [MemRow]     = []
+
+// The ceiling of one memory store, or zero for a handle that is not one.
+fn memory_capacity(cell: Int) -> Int [mutate]
+    match list.nth(mem_stores, cell)
+        Some(store) => store.capacity
+        None        => 0
+
+// How many records one memory store holds.
+fn memory_rows(cell: Int) -> Int [mutate]
+    var n = 0
+    for row in mem_rows
+        if row.cell == cell
+            n = n + 1
+    n
+
+// Count one eviction, so a deployment can alert on a ceiling that is
+// being hit rather than read about it in a complaint.
+fn memory_note_eviction(cell: Int) [mutate]
+    var out: [MemStore] = []
+    var i = 0
+    for store in mem_stores
+        if i == cell
+            list.push(out, MemStore { capacity: store.capacity,
+                                      evicted: store.evicted + 1 })
+        else
+            list.push(out, store)
+        i = i + 1
+    mem_stores = out
+
+// Drop the oldest record of one store: the front of its run of rows,
+// which is the record the ceiling exists to give up first.
+fn memory_evict_front(cell: Int) [mutate]
+    var first: ?Int = None
+    var i = 0
+    for row in mem_rows
+        if first == None and row.cell == cell
+            first = Some(i)
+        i = i + 1
+    let victim = match first
+        Some(found) => found
+        None        =>
+            // cov: skip — eviction follows a write to that store, so its cell holds a row; a ceiling below zero loops.
+            return
+    var keep: [MemRow] = []
+    var j = 0
+    for row in mem_rows
+        if j != victim
+            list.push(keep, row)
+        j = j + 1
+    mem_rows = keep
+    memory_note_eviction(cell)
+
+// A record as a file holds it: the expiry on its own first line, then
+// the payload as a store wrote it.
+//
+// The first line is the one line a payload never puts there — a payload
+// starts with its magic line — so splitting at the first newline is
+// unambiguous and the payload comes back byte for byte.
+fn encode_file(r: sess.SessRecord) -> Str
+    iso8601.format_datetime(r.expires_at) + "\n" + r.payload
+
+// The record a file holds, or the refusal where it is not a file this
+// package wrote.
+//
+// A file whose first line is not an instant is refused rather than
+// half-read: a truncated write, a text editor's backup and a payload
+// from an older release all arrive here, and none of them is a session.
+fn decode_file(path: Str, id: sessid.SessId,
+               text: Str) -> Result<?sess.SessRecord, sesserr.SessFault>
+    let lines = str.split(text, "\n")
+    let head = list.first(lines) ?? ""
+    match iso8601.parse_datetime(head)
+        Err(_)   => Err(SessRecordUnreadable("${path} is not a session file"))
+        Ok(when) =>
+            let payload = str.join(list.slice(lines, 1, list.len(lines)), "\n")
+            Ok(Some(SessRecord { id: id, payload: payload, expires_at: when }))
+
+// The instant a stored file ends, or `None` where it is not a file this
+// package wrote.
+fn file_expiry(text: Str) -> ?civil.CivilDateTime
+    let head = list.first(str.split(text, "\n")) ?? ""
+    match iso8601.parse_datetime(head)
+        Ok(when) => Some(when)
+        Err(_)   => None
+
+// Whether a stored file's record has ended by `now`.
+//
+// A file with no readable expiry is not one this package wrote, so a
+// sweep leaves it alone rather than deleting something it cannot date.
+fn file_ended(text: Str, now: civil.CivilDateTime) -> Bool
+    match file_expiry(text)
+        None       => false
+        Some(when) => civil.compare_datetime(when, now) <= 0
+
+// The whole seconds from `now` until an instant, and zero where the
+// instant has already passed.
+fn seconds_until(t: civil.CivilDateTime, now: civil.CivilDateTime) -> Int
+    match arith.between(now, t)
+        Ok(d)  =>
+            // An instant behind the clock is a negative delta, and a
+            // negative TTL is not zero to a remote store: it is an
+            // instruction to drop the record now.
+            let secs = span.as_seconds(d)
+            if secs < 0
+                return 0
+            secs
+        // cov: skip — arith.between answers a span for every pair of instants the calendar holds.
+        Err(_) => 0
 
 // Where sessions live.
 //
@@ -139,7 +275,10 @@ pub struct SessMemory
 //     println("${sessstore.memory_len(sessions)}")
 // ```
 pub fn memory(capacity: Int) -> SessMemory [mutate]
-    todo("session-nv.sessstore.memory")
+    // The handle is the index of this store's bookkeeping, so a handle
+    // minted here is never zero and never collides with another store's.
+    list.push(mem_stores, MemStore { capacity: capacity, evicted: 0 })
+    SessMemory { cell: list.len(mem_stores) - 1 }
 
 // How many records the store holds.
 //
@@ -150,7 +289,7 @@ pub fn memory(capacity: Int) -> SessMemory [mutate]
 //     println("${sessstore.memory_len(sessstore.memory(10))}")
 // ```
 pub fn memory_len(s: SessMemory) -> Int [mutate]
-    todo("session-nv.sessstore.memory_len")
+    memory_rows(s.cell)
 
 // How many records were dropped because the store was full.
 //
@@ -165,7 +304,9 @@ pub fn memory_len(s: SessMemory) -> Int [mutate]
 //     println("${sessstore.memory_evicted(sessstore.memory(10))}")
 // ```
 pub fn memory_evicted(s: SessMemory) -> Int [mutate]
-    todo("session-nv.sessstore.memory_evicted")
+    match list.nth(mem_stores, s.cell)
+        Some(store) => store.evicted
+        None        => 0
 
 // The in-memory store's cost: `[mutate]`, and nothing else.
 //
@@ -181,20 +322,68 @@ pub fn memory_evicted(s: SessMemory) -> Int [mutate]
 // ```
 impl SessStore[mutate] for SessMemory
     fn sess_get(self, id: sessid.SessId) -> Result<?sess.SessRecord, sesserr.SessFault> [mutate]
-        todo("session-nv.sessstore.SessMemory.sess_get")
+        // A record that is not there and a record that was deleted are
+        // the same answer, and the comparison is the constant-time one:
+        // this loop is the only place a request's identifier meets a
+        // stored one.
+        for row in mem_rows
+            if row.cell == self.cell and sessid.id_eq(row.record.id, id)
+                return Ok(Some(row.record))
+        Ok(None)
 
     fn sess_put(self, r: sess.SessRecord) -> ?sesserr.SessFault [mutate]
-        todo("session-nv.sessstore.SessMemory.sess_put")
+        // The new row goes last, so this store's rows stay in write
+        // order and its ceiling evicts the least recently written.
+        var keep: [MemRow] = []
+        for row in mem_rows
+            if not (row.cell == self.cell and sessid.id_eq(row.record.id, r.id))
+                list.push(keep, row)
+        list.push(keep, MemRow { cell: self.cell, record: r })
+        mem_rows = keep
+        while memory_rows(self.cell) > memory_capacity(self.cell)
+            memory_evict_front(self.cell)
+        None
 
     fn sess_drop(self, id: sessid.SessId) -> ?sesserr.SessFault [mutate]
-        todo("session-nv.sessstore.SessMemory.sess_drop")
+        // Deleting a record that was never there is a success, because
+        // a store that said otherwise would answer the question the
+        // identifier exists to make unanswerable.
+        var keep: [MemRow] = []
+        for row in mem_rows
+            if not (row.cell == self.cell and sessid.id_eq(row.record.id, id))
+                list.push(keep, row)
+        mem_rows = keep
+        None
 
     fn sess_touch(self, id: sessid.SessId,
                   expires_at: civil.CivilDateTime) -> ?sesserr.SessFault [mutate]
-        todo("session-nv.sessstore.SessMemory.sess_touch")
+        // The payload is carried over rather than rebuilt: a touch on
+        // an in-memory store is a new expiry and nothing else, which is
+        // the operation the trait exists to have cheap.
+        var keep: [MemRow] = []
+        for row in mem_rows
+            if row.cell == self.cell and sessid.id_eq(row.record.id, id)
+                list.push(keep, MemRow { cell: self.cell,
+                                         record: SessRecord { id: row.record.id,
+                                                               payload: row.record.payload,
+                                                               expires_at: expires_at } })
+            else
+                list.push(keep, row)
+        mem_rows = keep
+        None
 
     fn sess_sweep(self, now: civil.CivilDateTime) -> Result<Int, sesserr.SessFault> [mutate]
-        todo("session-nv.sessstore.SessMemory.sess_sweep")
+        // A record that has ended is one at its expiry or past it, the
+        // same instant `sess.is_expired` answers from.
+        var gone = 0
+        var keep: [MemRow] = []
+        for row in mem_rows
+            if row.cell == self.cell and civil.compare_datetime(row.record.expires_at, now) <= 0
+                gone = gone + 1
+            else
+                list.push(keep, row)
+        mem_rows = keep
+        Ok(gone)
 
 // ── The file store ───────────────────────────────────────────────────
 
@@ -223,7 +412,7 @@ pub struct SessFiles
 //     println(sessstore.files("/var/lib/app/sessions").root)
 // ```
 pub fn files(root: Str) -> SessFiles []
-    todo("session-nv.sessstore.files")
+    SessFiles { root: root }
 
 // The path a record would be written to.
 //
@@ -243,7 +432,11 @@ pub fn files(root: Str) -> SessFiles []
 //         Some(id) => println(sessstore.file_path(sessstore.files("/tmp/s"), id))
 // ```
 pub fn file_path(s: SessFiles, id: sessid.SessId) -> Str []
-    todo("session-nv.sessstore.file_path")
+    // The identifier's printed form is the whole of the name: it holds
+    // no separator and no dot, because `sessid.parse` refused every
+    // text that could, so there is no path arithmetic here to reach
+    // through.
+    s.root + "/" + sessid.text_of(id)
 
 // The file store's cost: `[fs]`, and nothing else.
 //
@@ -258,20 +451,75 @@ pub fn file_path(s: SessFiles, id: sessid.SessId) -> Str []
 // ```
 impl SessStore[fs] for SessFiles
     fn sess_get(self, id: sessid.SessId) -> Result<?sess.SessRecord, sesserr.SessFault> [fs]
-        todo("session-nv.sessstore.SessFiles.sess_get")
+        // A name that is not there is `None`, whether the file was
+        // never written or the whole directory is missing: the first
+        // `sess_put` is where a missing directory becomes a fault, and
+        // a read is not the place to report it.
+        let record_file = file_path(self, id)
+        if not fs.exists(record_file)
+            return Ok(None)
+        match fs.read(record_file)
+            None       => Err(SessStoreUnreadable("${record_file} could not be read"))
+            Some(text) => decode_file(record_file, id, text)
 
     fn sess_put(self, r: sess.SessRecord) -> ?sesserr.SessFault [fs]
-        todo("session-nv.sessstore.SessFiles.sess_put")
+        // The directory is not created here: a store that made one on
+        // every write would hide a mistyped root, and the refusal below
+        // names the path that could not be written.
+        let record_file = file_path(self, r.id)
+        if fs.write(record_file, encode_file(r))
+            return None
+        Some(SessStoreUnwritable("${record_file} could not be written"))
 
     fn sess_drop(self, id: sessid.SessId) -> ?sesserr.SessFault [fs]
-        todo("session-nv.sessstore.SessFiles.sess_drop")
+        // Nothing to delete is a success, and the file is not looked up
+        // first: `fs.delete` on a name that is not there answers
+        // failure, which would turn an ordinary double sign-out into a
+        // fault the caller has to swallow.
+        let record_file = file_path(self, id)
+        if not fs.exists(record_file)
+            return None
+        if fs.delete(record_file)
+            return None
+        Some(SessStoreUnwritable("${record_file} could not be deleted"))
 
     fn sess_touch(self, id: sessid.SessId,
                   expires_at: civil.CivilDateTime) -> ?sesserr.SessFault [fs]
-        todo("session-nv.sessstore.SessFiles.sess_touch")
+        // A directory of files has no expiry column, so a touch is the
+        // read-modify-write the trait's doc says it is: read the record,
+        // put the new instant on its first line, write it back.
+        let record_file = file_path(self, id)
+        if not fs.exists(record_file)
+            return None
+        match fs.read(record_file)
+            None       => Some(SessStoreUnreadable("${record_file} could not be read"))
+            Some(text) =>
+                let lines = str.split(text, "\n")
+                let payload = str.join(list.slice(lines, 1, list.len(lines)), "\n")
+                let moved = SessRecord { id: id, payload: payload,
+                                         expires_at: expires_at }
+                if fs.write(record_file, encode_file(moved))
+                    return None
+                Some(SessStoreUnwritable("${record_file} could not be written"))
 
     fn sess_sweep(self, now: civil.CivilDateTime) -> Result<Int, sesserr.SessFault> [fs]
-        todo("session-nv.sessstore.SessFiles.sess_sweep")
+        // Only a name that parses as an identifier is a record: the
+        // directory may hold a README, an editor's backup or another
+        // application's file, and a sweep is not licensed to delete
+        // anything this package could not have written.
+        var gone = 0
+        for name in fs.read_dir(self.root)
+            match sessid.parse(name)
+                None     => ()
+                Some(id) =>
+                    let record_file = file_path(self, id)
+                    if fs.is_file(record_file)
+                        match fs.read(record_file)
+                            Some(text) =>
+                                if file_ended(text, now) and fs.delete(record_file)
+                                    gone = gone + 1
+                            None       => ()
+        Ok(gone)
 
 // ── The shape a network store takes ──────────────────────────────────
 
@@ -308,7 +556,7 @@ pub struct SessRemote
 //     println(sessstore.remote_defaults().key_prefix)
 // ```
 pub fn remote_defaults() -> SessRemote []
-    todo("session-nv.sessstore.remote_defaults")
+    SessRemote { key_prefix: "session:", server_expires: true, cheap_touch: true }
 
 // The key a record has on a remote sessions.
 //
@@ -326,7 +574,7 @@ pub fn remote_defaults() -> SessRemote []
 //         Some(id) => println(sessstore.remote_key(sessstore.remote_defaults(), id))
 // ```
 pub fn remote_key(r: SessRemote, id: sessid.SessId) -> Str []
-    todo("session-nv.sessstore.remote_key")
+    r.key_prefix + sessid.text_of(id)
 
 // The seconds a record should live on a remote sessions, given a policy
 // and a session.
@@ -352,4 +600,10 @@ pub fn remote_key(r: SessRemote, id: sessid.SessId) -> Str []
 //     println("${sessstore.remote_ttl(sess.defaults(), s, a_moment())}")
 // ```
 pub fn remote_ttl(p: sess.SessPolicy, s: sess.Sess, now: civil.CivilDateTime) -> Int []
-    todo("session-nv.sessstore.remote_ttl")
+    // A policy with no deadline at all answers zero, and a remote store
+    // must read that as "no TTL" rather than "expire now": the two are
+    // one character apart in most clients and the second one logs
+    // everybody out.
+    if p.idle_secs <= 0 and p.absolute_secs <= 0
+        return 0
+    seconds_until(sess.expires_at(s, p), now)

@@ -1,8 +1,6 @@
 // sesscookie.nv — the cookie half: the identifier a store looks up, or
 // the whole session with no store at all.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // TWO KINDS OF SESSION COOKIE, AND THE DIFFERENCE IS WHERE THE DATA
 // IS.  An IDENTIFIER cookie carries a signed session identifier and
 // the data lives in a sessions.  A CLIENT-SIDE cookie carries the
@@ -44,12 +42,190 @@
 // signed-in person looking signed out; `Lax` keeps it on a top-level
 // GET and drops it on a cross-site POST, which is the CSRF case.
 
-use cookieattr
-use cookieseal
+use std.bytes
+use std.list
+use std.str
 use civil
+use cookieattr
+use cookieparse
+use cookieseal
+use cookiewrite
+use digest
+use hashing
 use sess
 use sesserr
 use sessid
+
+// The cipher a client-side cookie seals under.
+//
+// cookie-nv composes a cipher the caller supplies and crypto-nv has no
+// AEAD, so this package brings its own out of the one primitive both
+// publish: HMAC-SHA256.  The keystream is HMAC-SHA256 blocks under one
+// subkey, the tag is HMAC-SHA256 over the associated data, the nonce
+// and the ciphertext under another, and the two subkeys are derived
+// from the one key separately, which is encrypt-then-MAC with the keys
+// separated.  `key_bytes` is the 32 `cookieseal.key_len` names, and a
+// key of another length is refused rather than padded.
+fn client_cipher() -> cookieseal.CookieCipher
+    cookieseal.cipher("hmac-sha256 ctr, hmac-sha256 tag", 32, 16, 32,
+                      seal_box, open_box)
+
+// The MAC subkey of a cipher key, so that one key is never used for
+// two jobs.
+fn mac_key(key: Bytes) -> Bytes
+    hashing.hmac_sha256(key, bytes.from_str("session-nv mac"),
+                        bytes.zeros(hashing.SHA256_DIGEST_BYTES))
+
+// The keystream subkey of a cipher key.
+fn stream_key(key: Bytes) -> Bytes
+    hashing.hmac_sha256(key, bytes.from_str("session-nv stream"),
+                        bytes.zeros(hashing.SHA256_DIGEST_BYTES))
+
+// One 32-byte keystream block, with the counter inside it so that no
+// block is used twice under one nonce.
+fn stream_block(k: Bytes, nonce: Bytes, i: Int) -> Bytes
+    hashing.hmac_sha256(k, bytes.from_str("session-nv block") + nonce + bytes.u32_be(i),
+                        bytes.zeros(hashing.SHA256_DIGEST_BYTES))
+
+// `data` exclusive-ored against the keystream's first `bytes.len(data)`
+// bytes.
+fn xor_keystream(data: Bytes, nonce: Bytes, k: Bytes) -> Bytes
+    var out = bytes.clone(data)
+    var i = 0
+    let n = bytes.len(data)
+    while i < n
+        let block = stream_block(k, nonce, i / 32)
+        let s = bytes.byte_at(block, i % 32) ?? 0
+        let d = bytes.byte_at(data, i) ?? 0
+        bytes.set_u8(out, i, s ^ d)
+        i = i + 1
+    out
+
+// The tag over the associated data, the nonce and the ciphertext.
+fn box_tag(k: Bytes, nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Bytes
+    let joined = aad + nonce + ciphertext
+    hashing.hmac_sha256(k, joined, bytes.zeros(hashing.SHA256_DIGEST_BYTES))
+
+// Sealing: the ciphertext, then its 32-byte tag.
+fn seal_box(key: Bytes, nonce: Bytes, aad: Bytes, plain: Bytes) -> Bytes
+    let ct = xor_keystream(plain, nonce, stream_key(key))
+    let tag = box_tag(mac_key(key), nonce, aad, ct)
+    ct + tag
+
+// Opening: the tag checked in constant time before a byte is
+// decrypted, so a forged value costs one comparison and no plaintext.
+fn open_box(key: Bytes, nonce: Bytes, aad: Bytes, sealed: Bytes) -> ?Bytes
+    let n = bytes.len(sealed)
+    if n < hashing.SHA256_DIGEST_BYTES
+        return None
+    let body = n - hashing.SHA256_DIGEST_BYTES
+    let ct = bytes.slice(sealed, 0, body)
+    let tag = bytes.slice(sealed, body, n)
+    if not digest.ct_eq(tag, box_tag(mac_key(key), nonce, aad, ct))
+        return None
+    Some(xor_keystream(ct, nonce, stream_key(key)))
+
+// The nonce a client-side session seals under: 16 bytes of HMAC over
+// the plaintext rather than a drawn value, because this module performs
+// nothing.  Two plaintexts under one key therefore get different
+// nonces, and one plaintext gets one ciphertext, so an unchanged
+// session seals to an unchanged cookie.
+fn nonce_for(key: Bytes, aad: Bytes, plain: Str) -> Bytes
+    let msg = aad + bytes.from_str("nonce") + bytes.from_str(plain)
+    let full = hashing.hmac_sha256(mac_key(key), msg, bytes.zeros(hashing.SHA256_DIGEST_BYTES))
+    bytes.slice(full, 0, 16)
+
+// The end of the calendar, as the expiry of a record built here rather
+// than read out of a store.  A client-side cookie has no stored
+// expiry, and `sess.of_record` reads the identifier and the payload.
+fn far_future() -> civil.CivilDateTime
+    civil.datetime(civil.date(9999, 12, 31)!, civil.midnight())
+
+// The text a client-side cookie carries before it is sealed, which is
+// the identifier on a line of its own and then the payload, because a
+// payload does not name the session it holds.
+fn client_plain(s: sess.Sess) -> Str
+    let record = sess.to_record(s, sess.defaults(), s.seen_at)
+    sessid.text_of(s.id) + "\n" + record.payload
+
+// The `Set-Cookie` line a client-side session takes, or the fault that
+// stops one being written: a key set that cannot seal, attributes a
+// browser would ignore, or an identifier that is not one.
+fn client_line(c: SessCookie, s: sess.Sess) -> Result<Str, sesserr.SessFault>
+    if cookieseal.key_count(c.keys) == 0
+        return Err(SessNoKey)
+    let set = c.keys.keys
+    let key = list.first(set) ?? bytes.zeros(0)
+    if bytes.len(key) != 32
+        return Err(SessPolicyImpossible("a client-side cookie needs a 32-byte key"))
+    let name = c.name
+    let plain = client_plain(s)
+    let nonce = nonce_for(key, bytes.from_str(name), plain)
+    match cookieseal.encrypt(name, plain, c.keys, client_cipher(), nonce)
+        Err(_)     =>
+            // cov: skip — the key count and its length were checked above, so encrypt answers a sealed value.
+            Err(SessCookieUnsealed(name))
+        Ok(sealed) =>
+            match cookiewrite.set_cookie(name, sealed, c.attrs)
+                Ok(line) => Ok(line)
+                // cov: skip — a SessCookie carries only attributes its constructors accepted.
+                Err(e)   => Err(SessPolicyImpossible(e.message()))
+
+// The session a decrypted client-side payload holds: nothing where the
+// identifier is not one this package mints, the payload is not the
+// shape `client_plain` writes, or the policy has ended it.
+fn client_session(text: Str, p: sess.SessPolicy,
+                  now: civil.CivilDateTime) -> Result<?sess.Sess, sesserr.SessFault>
+    let parts = str.split(text, "\n")
+    if list.len(parts) < 2
+        // cov: skip — the plaintext is written by client_plain, which always writes two lines.
+        return Err(SessRecordUnreadable("a client-side cookie that is not the shape this package writes"))
+    let head = parts[0]
+    let rest = str.join(list.slice(parts, 1, list.len(parts)), "\n")
+    match sessid.parse(head)
+        None     =>
+            // cov: skip — the head of that plaintext is an identifier this package minted.
+            Err(SessBadId("a client-side cookie under an identifier that is not one"))
+        Some(id) =>
+            client_under(id, rest, p, now)
+
+// The session a payload holds under an identifier this package minted,
+// or nothing where the policy has already ended it — a handler is
+// never handed a session it then has to check itself.
+fn client_under(id: sessid.SessId, payload: Str, p: sess.SessPolicy,
+                now: civil.CivilDateTime) -> Result<?sess.Sess, sesserr.SessFault>
+    let record = SessRecord { id: id, payload: payload, expires_at: far_future() }
+    match sess.of_record(record)
+        // cov: skip — the payload inside a sealed cookie was written by this package.
+        Err(f) => Err(f)
+        Ok(s)  =>
+            if sess.is_expired(s, p, now)
+                Ok(None)
+            else
+                Ok(Some(s))
+
+// How long the cookie an identifier session is written with may live:
+// the shorter of the policy's two positive timeouts, since that is the
+// one that would have ended the record anyway.
+fn cookie_age(p: sess.SessPolicy) -> Int
+    var age = p.idle_secs
+    if p.absolute_secs > 0 and (age <= 0 or p.absolute_secs < age)
+        age = p.absolute_secs
+    age
+
+// The attributes with the cookie's lifetime set from the policy, so
+// that a cookie cannot outlive the record it names.
+fn cookie_life(a: cookieattr.CookieAttrs, age: Int) -> cookieattr.CookieAttrs
+    if age > 0
+        CookieAttrs { domain: a.domain, path_value: a.path_value,
+                      life: CookieLifeMaxAge(age), secure: a.secure,
+                      http_only: a.http_only, same_site: a.same_site,
+                      partitioned: a.partitioned }
+    else
+        CookieAttrs { domain: a.domain, path_value: a.path_value,
+                      life: CookieLifeSession, secure: a.secure,
+                      http_only: a.http_only, same_site: a.same_site,
+                      partitioned: a.partitioned }
 
 // How a session travels in a cookie.
 pub enum SessCookieKind
@@ -98,7 +274,8 @@ pub struct SessCookie
 //     println(sesscookie.defaults(k).name)
 // ```
 pub fn defaults(keys: cookieseal.CookieKeys) -> SessCookie []
-    todo("session-nv.sesscookie.defaults")
+    SessCookie { name: "__Host-sid", kind: SessCookieId,
+                 attrs: cookieattr.defaults(), keys: keys }
 
 // A client-side session cookie: the same attributes, the whole session
 // encrypted into the value.
@@ -113,7 +290,8 @@ pub fn defaults(keys: cookieseal.CookieKeys) -> SessCookie []
 //     println("${sesscookie.is_client_side(sesscookie.client_side(k))}")
 // ```
 pub fn client_side(keys: cookieseal.CookieKeys) -> SessCookie []
-    todo("session-nv.sesscookie.client_side")
+    SessCookie { name: "__Host-sid", kind: SessCookieClient,
+                 attrs: cookieattr.defaults(), keys: keys }
 
 // The same cookie under another name.
 //
@@ -134,7 +312,11 @@ pub fn client_side(keys: cookieseal.CookieKeys) -> SessCookie []
 //         Err(_) => println("that name and those attributes disagree")
 // ```
 pub fn with_name(c: SessCookie, name: Str) -> Result<SessCookie, sesserr.SessFault> []
-    todo("session-nv.sesscookie.with_name")
+    let attrs = c.attrs
+    match list.first(cookieattr.check_attrs(name, attrs))
+        Some(e) => Err(SessPolicyImpossible(e.message()))
+        None    => Ok(SessCookie { name: name, kind: c.kind,
+                                   attrs: attrs, keys: c.keys })
 
 // The same cookie with attributes the caller chose.
 //
@@ -157,7 +339,10 @@ pub fn with_name(c: SessCookie, name: Str) -> Result<SessCookie, sesserr.SessFau
 // ```
 pub fn with_attrs(c: SessCookie,
                   a: cookieattr.CookieAttrs) -> Result<SessCookie, sesserr.SessFault> []
-    todo("session-nv.sesscookie.with_attrs")
+    match list.first(cookieattr.check_attrs(c.name, a))
+        Some(e) => Err(SessPolicyImpossible(e.message()))
+        None    => Ok(SessCookie { name: c.name, kind: c.kind,
+                                   attrs: a, keys: c.keys })
 
 // Whether this cookie carries the session itself.
 //
@@ -171,7 +356,9 @@ pub fn with_attrs(c: SessCookie,
 //     println("${sesscookie.is_client_side(sesscookie.defaults(k))}")
 // ```
 pub fn is_client_side(c: SessCookie) -> Bool []
-    todo("session-nv.sesscookie.is_client_side")
+    match c.kind
+        SessCookieClient => true
+        SessCookieId     => false
 
 // Every attribute problem with this cookie, as cookie-nv reports them.
 //
@@ -190,7 +377,7 @@ pub fn is_client_side(c: SessCookie) -> Bool []
 //     println("${list.len(sesscookie.problems(sesscookie.defaults(k)))}")
 // ```
 pub fn problems(c: SessCookie) -> [cookieattr.CookieError] []
-    todo("session-nv.sesscookie.problems")
+    cookieattr.check_attrs(c.name, c.attrs)
 
 // ── Reading ──────────────────────────────────────────────────────────
 
@@ -216,7 +403,15 @@ pub fn problems(c: SessCookie) -> [cookieattr.CookieError] []
 //         Err(_)      => println("a cookie was there and did not verify")
 // ```
 pub fn read_id(c: SessCookie, cookie_header: Str) -> Result<?sessid.SessId, sesserr.SessFault> []
-    todo("session-nv.sesscookie.read_id")
+    match cookieparse.get_str(cookie_header, c.name)
+        None        => Ok(None)
+        Some(value) =>
+            match cookieseal.verify(c.name, value, c.keys)
+                Err(_)   => Err(SessCookieUnsealed(c.name))
+                Ok(pair) =>
+                    match sessid.parse(pair.0)
+                        Some(id) => Ok(Some(id))
+                        None     => Err(SessBadId("a signed value that is not an identifier"))
 
 // The whole session a client-side cookie carries, decrypted.
 //
@@ -241,7 +436,12 @@ pub fn read_id(c: SessCookie, cookie_header: Str) -> Result<?sessid.SessId, sess
 // ```
 pub fn read_client(c: SessCookie, cookie_header: Str, p: sess.SessPolicy,
                    now: civil.CivilDateTime) -> Result<?sess.Sess, sesserr.SessFault> []
-    todo("session-nv.sesscookie.read_client")
+    match cookieparse.get_str(cookie_header, c.name)
+        None        => Ok(None)
+        Some(value) =>
+            match cookieseal.decrypt(c.name, value, c.keys, client_cipher())
+                Err(_)   => Err(SessCookieUnsealed(c.name))
+                Ok(pair) => client_session(pair.0, p, now)
 
 // Which key verified a cookie, as an index into the key list.
 //
@@ -262,7 +462,17 @@ pub fn read_client(c: SessCookie, cookie_header: Str, p: sess.SessPolicy,
 //         None    => println("nothing verified it")
 // ```
 pub fn verified_by(c: SessCookie, cookie_header: Str) -> ?Int []
-    todo("session-nv.sesscookie.verified_by")
+    match cookieparse.get_str(cookie_header, c.name)
+        None        => None
+        Some(value) =>
+            if is_client_side(c)
+                match cookieseal.decrypt(c.name, value, c.keys, client_cipher())
+                    Ok(pair) => Some(pair.1)
+                    Err(_)   => None
+            else
+                match cookieseal.verify(c.name, value, c.keys)
+                    Ok(pair) => Some(pair.1)
+                    Err(_)   => None
 
 // ── Writing ──────────────────────────────────────────────────────────
 
@@ -290,7 +500,14 @@ pub fn verified_by(c: SessCookie, cookie_header: Str) -> ?Int []
 // ```
 pub fn write_id(c: SessCookie, s: sess.Sess,
                 p: sess.SessPolicy) -> Result<Str, sesserr.SessFault> []
-    todo("session-nv.sesscookie.write_id")
+    if cookieseal.key_count(c.keys) == 0
+        return Err(SessNoKey)
+    let name = c.name
+    let sealed = cookieseal.sign(name, sessid.text_of(s.id), c.keys)
+    match cookiewrite.set_cookie(name, sealed, cookie_life(c.attrs, cookie_age(p)))
+        Ok(line) => Ok(line)
+        // cov: skip — the attributes were accepted when the cookie was built, so the write answers a line.
+        Err(e)   => Err(SessPolicyImpossible(e.message()))
 
 // The `Set-Cookie` line for a client-side session, encrypted.
 //
@@ -318,7 +535,12 @@ pub fn write_id(c: SessCookie, s: sess.Sess,
 // ```
 pub fn write_client(c: SessCookie, s: sess.Sess,
                     p: sess.SessPolicy) -> Result<Str, sesserr.SessFault> []
-    todo("session-nv.sesscookie.write_client")
+    let line = client_line(c, s)!
+    let size = str.len(line)
+    if size > p.cookie_ceiling
+        Err(SessCookieTooLarge(size, p.cookie_ceiling))
+    else
+        Ok(line)
 
 // How many bytes a client-side session's cookie would take.
 //
@@ -343,7 +565,11 @@ pub fn write_client(c: SessCookie, s: sess.Sess,
 //     println("${sesscookie.client_bytes(sesscookie.client_side(k), s)}")
 // ```
 pub fn client_bytes(c: SessCookie, s: sess.Sess) -> Int []
-    todo("session-nv.sesscookie.client_bytes")
+    // A key set that cannot seal is a write that will be refused, and a
+    // cookie that is not written is not a cookie that takes bytes.
+    match client_line(c, s)
+        Ok(line) => str.len(line)
+        Err(_)   => 0
 
 // The browser's per-cookie ceiling: 4096.
 //
@@ -358,7 +584,7 @@ pub fn client_bytes(c: SessCookie, s: sess.Sess) -> Int []
 //     println("${sesscookie.cookie_ceiling()}")
 // ```
 pub fn cookie_ceiling() -> Int []
-    todo("session-nv.sesscookie.cookie_ceiling")
+    4096
 
 // The `Set-Cookie` line that ends a session: an empty value and an
 // expiry in the past.
@@ -380,7 +606,10 @@ pub fn cookie_ceiling() -> Int []
 //         Err(_)   => println("refused")
 // ```
 pub fn write_deletion(c: SessCookie) -> Result<Str, sesserr.SessFault> []
-    todo("session-nv.sesscookie.write_deletion")
+    match cookiewrite.delete_cookie(c.name, c.attrs)
+        Ok(line) => Ok(line)
+        // cov: skip — the attributes were accepted when the cookie was built, so the deletion answers a line.
+        Err(e)   => Err(SessPolicyImpossible(e.message()))
 
 // ── Key rotation ─────────────────────────────────────────────────────
 
@@ -403,7 +632,8 @@ pub fn write_deletion(c: SessCookie) -> Result<Str, sesserr.SessFault> []
 //     println("${sesscookie.key_count(c)}")
 // ```
 pub fn rotate_key(c: SessCookie, newest: Bytes) -> SessCookie []
-    todo("session-nv.sesscookie.rotate_key")
+    SessCookie { name: c.name, kind: c.kind, attrs: c.attrs,
+                 keys: cookieseal.rotate(c.keys, newest) }
 
 // How many keys this cookie will verify against.
 //
@@ -417,4 +647,4 @@ pub fn rotate_key(c: SessCookie, newest: Bytes) -> SessCookie []
 //     println("${sesscookie.key_count(sesscookie.defaults(k))}")
 // ```
 pub fn key_count(c: SessCookie) -> Int []
-    todo("session-nv.sesscookie.key_count")
+    cookieseal.key_count(c.keys)

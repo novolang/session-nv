@@ -1,9 +1,6 @@
 // sess_tests.nv — the session value: change tracking, the two
 // timeouts, rotation, and flash messages.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: session-nv.sess.<fn>`.
-//
 // NOTHING HERE READS A CLOCK OR TOUCHES A STORE.  Every time is a
 // literal and every session is built from public constructors, which
 // is the whole point of keeping the value half `[]`: "does rotation

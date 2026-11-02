@@ -2,9 +2,6 @@
 // cookie to a host, the ceiling a browser enforces in silence, and the
 // key list that makes rotation possible.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: session-nv.sesscookie.<fn>`.
-//
 // Everything here is `[io]` alone.  The cookie half performs nothing —
 // it is cookie-nv's arithmetic over a string — which is what makes the
 // 4096-byte refusal and the `__Host-` rules testable without a browser.

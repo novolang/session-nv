@@ -1,15 +1,10 @@
 [package]
 name        = "session-nv"
-version     = "0.0.3"
-description = "Sessions for a web application: a store trait with an effect parameter, so a memory store costs [mutate] and a file store costs [fs] and the middleware costs whichever one you mounted.  Signed-cookie and store-backed sessions behind one interface, with rotation on privilege change.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "Sessions for a web application: a store trait with an effect parameter, so a memory store costs [mutate] and a file store costs [fs] and the middleware costs whichever one you mounted.  Signed-cookie and store-backed sessions behind one interface, with rotation on privilege change."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `host`, and the effect rows inside it are the design.
 #
@@ -40,7 +35,7 @@ category    = "web"
 tags        = ["session", "cookie", "middleware", "web", "tower-sessions", "flask-session", "authentication", "csrf"]
 repository  = "https://github.com/novolang/session-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
@@ -65,11 +60,11 @@ cookie-nv   = "^0.1.0"
 # which is why every expiry rule here is a test and not a sleep.
 calendar-nv = "^0.2.0"
 
-# crypto-nv is one function: `digest.ct_eq`.  A session identifier is
-# compared against a value an attacker supplies, so the comparison is
-# constant-time or it is an oracle that leaks the identifier a byte at
-# a time.  It is the one comparison in this package that may not be
-# `==`.
+# crypto-nv is two functions here: `digest.ct_eq`, because a session
+# identifier is compared against a value an attacker supplies and the
+# comparison is constant-time or it is an oracle that leaks the
+# identifier a byte at a time; and `hashing.hmac_sha256`, which is the
+# only primitive under the client-side cookie's seal.
 crypto-nv   = "^0.1.1"
 
 # uuid-nv is the default identifier: a version 4 from the operating

@@ -1,9 +1,6 @@
 // sessstore_tests.nv — the trait with the effect parameter, and what
 // each store costs.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: session-nv.sessstore.<fn>`.
-//
 // THIS FILE'S EFFECT ROWS ARE PART OF THE ASSERTION.  `[io, mutate]`
 // on the memory-store tests and `[io, fs]` on the file-store ones is
 // not decoration: it is the compiler agreeing that a memory store
@@ -136,12 +133,12 @@ fn test_a_file_name_is_the_identifier_and_nothing_else() [io]
     // refuses everything outside its alphabet, so the join cannot
     // reach through a `..` that was never in the value.
     test.case("the path is the root and the identifier")
-    let path = sessstore.file_path(sessstore.files("/var/lib/s"), an_id())
-    test.assert(str.starts_with(path, "/var/lib/s"))
-    test.assert(str.contains(path, sessid.text_of(an_id())))
+    let file = sessstore.file_path(sessstore.files("/var/lib/s"), an_id())
+    test.assert(str.starts_with(file, "/var/lib/s"))
+    test.assert(str.contains(file, sessid.text_of(an_id())))
 
     test.case("and there is no traversal in it")
-    test.assert(not str.contains(path, ".."))
+    test.assert(not str.contains(file, ".."))
 
 @test
 fn test_the_remote_shape_is_a_value_rather_than_a_dependency() [io]
